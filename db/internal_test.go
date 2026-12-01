@@ -301,7 +301,7 @@ func TestRecordListPaging(t *testing.T) {
 	base := time.Date(2026, time.March, 1, 12, 0, 0, 0, time.UTC)
 	newestFirst := []string{}
 	for idx := 0; idx < 5; idx++ {
-		entry, err := dbClient.DefineNewRecord(utCtx, fmt.Sprintf("key-%d", idx))
+		entry, err := dbClient.DefineNewRecord(utCtx, fmt.Sprintf("key-%d", idx), nil)
 		assert.Nil(err)
 		stampCreatedAt(
 			t, impl, &RecordDBEntry{}, entry.ID, base.Add(time.Duration(idx)*time.Minute),
@@ -332,4 +332,83 @@ func TestRecordListPaging(t *testing.T) {
 	assert.Equal(newestFirst, pageThrough(t, 2, func(page CommonListEntryQueryFilter) []string {
 		return listIDs(RecordQueryFilter{CommonListEntryQueryFilter: page})
 	}))
+}
+
+// TestRecordVersionPruneBatches verifies that a prune larger than one delete statement
+// removes every version past the limit, and records them all in one audit event.
+//
+// A record which gains a limit after a long unbounded history is the case this covers: the
+// first prune can hold far more versions than a single statement can bind.
+func TestRecordVersionPruneBatches(t *testing.T) {
+	assert := assert.New(t)
+	log.SetLevel(log.DebugLevel)
+
+	utCtx := context.Background()
+	impl, dbClient := newInternalTestClient(utCtx, t)
+	assert.Nil(dbClient.MarkSystemReady(utCtx))
+
+	recordName := fmt.Sprintf("key-%s", ulid.Make().String())
+	record, err := dbClient.DefineNewRecord(utCtx, recordName, nil)
+	assert.Nil(err)
+	key, err := dbClient.RecordEncryptionKey(utCtx, []byte("wrapped-key-material"), internalTestKekID)
+	assert.Nil(err)
+
+	// More than one batch of history, written in one transaction to keep the test quick
+	written := []string{}
+	assert.Nil(impl.UseDatabaseInTransaction(
+		utCtx, func(ctx context.Context, txClient Database) error {
+			for idx := 0; idx < pruneVersionBatchSize+5; idx++ {
+				versionID := NewRecordVersionID()
+				if _, err := txClient.DefineNewVersionForRecord(
+					ctx, record, versionID, key,
+					fmt.Appendf(nil, "value-%d", idx), fmt.Appendf(nil, "nonce-%d", idx),
+					time.Now().UTC(),
+				); err != nil {
+					return err
+				}
+				written = append(written, versionID)
+			}
+			return nil
+		},
+	))
+
+	// Give the record a limit of one without enforcing it, so the next call does all the work
+	assert.Nil(
+		impl.db.Model(&RecordDBEntry{}).Where("id = ?", record.ID).Update("max_versions", 1).Error,
+	)
+
+	pruned, err := dbClient.enforceRecordVersionLimit(record.ID)
+	assert.Nil(err)
+	assert.Equal(written[:len(written)-1], pruned)
+
+	versions, err := dbClient.ListVersionsOfOneRecord(utCtx, record, RecordVersionQueryFilter{})
+	assert.Nil(err)
+	if assert.Len(versions, 1) {
+		assert.Equal(written[len(written)-1], versions[0].ID)
+	}
+
+	// One event lists every pruned version
+	events, err := dbClient.ListSystemEvents(utCtx, SystemEventQueryFilter{
+		EventTypes: []models.SystemEventTypeENUMType{models.SystemEventTypePruneRecordVersions},
+	})
+	assert.Nil(err)
+	if assert.Len(events, 1) {
+		metadata, err := events[0].ParseMetadata(dbClient.validator)
+		assert.Nil(err)
+		parsed, ok := metadata.(models.SystemEventRecordVersionsPruned)
+		assert.True(ok)
+		assert.Equal(record.ID, parsed.RecordID)
+		assert.Equal(recordName, parsed.RecordName)
+		assert.Equal(pruned, parsed.VersionIDs)
+	}
+
+	// Enforcing again finds nothing to prune, and audits nothing
+	pruned, err = dbClient.enforceRecordVersionLimit(record.ID)
+	assert.Nil(err)
+	assert.Empty(pruned)
+	events, err = dbClient.ListSystemEvents(utCtx, SystemEventQueryFilter{
+		EventTypes: []models.SystemEventTypeENUMType{models.SystemEventTypePruneRecordVersions},
+	})
+	assert.Nil(err)
+	assert.Len(events, 1)
 }

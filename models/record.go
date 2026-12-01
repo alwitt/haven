@@ -10,10 +10,30 @@ type Record struct {
 	// Name record name / key
 	Name string `json:"name" gorm:"column:name;not null;unique" validate:"required"`
 
+	// MaxVersions the most versions this record keeps; once a new version takes the count
+	// past it, the oldest versions are pruned. nil keeps every version.
+	MaxVersions *int `json:"max_versions,omitempty" gorm:"column:max_versions;default:null" validate:"omitempty,min=1"`
+
 	// CreatedAt entry creation timestamp
 	CreatedAt time.Time `json:"created_at"`
 	// UpdatedAt entry update timestamp
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+/*
+SameVersionLimit whether the record's version limit is the same as the one given
+
+nil means no limit, so no limit is the same as nil, and is never the same as a set limit.
+Set limits compare by value, not by pointer.
+
+	@param maxVersions *int - the version limit to compare against
+	@returns whether it is the record's version limit
+*/
+func (r Record) SameVersionLimit(maxVersions *int) bool {
+	if r.MaxVersions == nil || maxVersions == nil {
+		return r.MaxVersions == nil && maxVersions == nil
+	}
+	return *r.MaxVersions == *maxVersions
 }
 
 // RecordVersion one version of the record value

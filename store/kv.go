@@ -19,15 +19,27 @@ type ProtectedKVStore interface {
 	/*
 		RecordKeyValue record a key value pair
 
+		maxVersions sets the most versions the key keeps. nil leaves the key's limit as it is,
+		so a new key keeps every version. A new key is created with the given limit. An
+		existing key whose limit differs has it changed, and enforced, before the value is
+		written. Removing a limit takes UpdateMaxKeyVersions.
+
 			@param ctx context.Context - execution context
 			@param key string - key
 			@param value []byte - value
 			@param timestamp time.Time - record timestamp
+			@param maxVersions *int - the most versions the key keeps; nil leaves the limit as
+			    it is. When set, it must be at least 1.
 			@param activeDBClient Database - existing database transaction
 			@returns the record and record version entry
 	*/
 	RecordKeyValue(
-		ctx context.Context, key string, value []byte, timestamp time.Time, activeDBClient db.Database,
+		ctx context.Context,
+		key string,
+		value []byte,
+		timestamp time.Time,
+		maxVersions *int,
+		activeDBClient db.Database,
 	) (models.Record, models.RecordVersion, error)
 
 	/*
@@ -74,6 +86,40 @@ type ProtectedKVStore interface {
 			@param activeDBClient Database - existing database transaction
 	*/
 	DeleteKey(ctx context.Context, key string, activeDBClient db.Database) error
+
+	/*
+		UpdateMaxKeyVersions change the most versions a key keeps
+
+		The new limit is enforced at once: if the key holds more versions than it allows, the
+		oldest are pruned.
+
+			@param ctx context.Context - execution context
+			@param key string - key
+			@param maxVersions *int - the most versions the key keeps; nil removes the limit.
+			    When set, it must be at least 1.
+			@param activeDBClient Database - existing database transaction
+			@returns the updated record
+	*/
+	UpdateMaxKeyVersions(
+		ctx context.Context, key string, maxVersions *int, activeDBClient db.Database,
+	) (models.Record, error)
+
+	/*
+		RenameKey give a key a new name
+
+		The key keeps its record ID, its version limit and every version, and each version
+		still decrypts. Renaming a key to the name it already has changes nothing. A name
+		already in use by another key fails with a goutils.ConsistencyError.
+
+			@param ctx context.Context - execution context
+			@param key string - key
+			@param newKey string - the key's new name
+			@param activeDBClient Database - existing database transaction
+			@returns the updated record
+	*/
+	RenameKey(
+		ctx context.Context, key string, newKey string, activeDBClient db.Database,
+	) (models.Record, error)
 }
 
 // protectedKVStore implements ProtectedKVStore
@@ -165,15 +211,27 @@ func NewProtectedKVStore(
 /*
 RecordKeyValue record a key value pair
 
+maxVersions sets the most versions the key keeps. nil leaves the key's limit as it is, so a
+new key keeps every version. A new key is created with the given limit. An existing key
+whose limit differs has it changed, and enforced, before the value is written. Removing a
+limit takes UpdateMaxKeyVersions.
+
 	@param ctx context.Context - execution context
 	@param key string - key
 	@param value []byte - value
 	@param timestamp time.Time - record timestamp
+	@param maxVersions *int - the most versions the key keeps; nil leaves the limit as it
+	    is. When set, it must be at least 1.
 	@param activeDBClient Database - existing database transaction
 	@returns the record and record version entry
 */
 func (s *protectedKVStore) RecordKeyValue(
-	ctx context.Context, key string, value []byte, timestamp time.Time, activeDBClient db.Database,
+	ctx context.Context,
+	key string,
+	value []byte,
+	timestamp time.Time,
+	maxVersions *int,
+	activeDBClient db.Database,
 ) (models.Record, models.RecordVersion, error) {
 	var recordEntry models.Record
 	var versionEntry models.RecordVersion
@@ -199,9 +257,20 @@ func (s *protectedKVStore) RecordKeyValue(
 					)
 				}
 				// Make a new record
-				recordEntry, err = dbClient.DefineNewRecord(dbCtx, key)
+				recordEntry, err = dbClient.DefineNewRecord(dbCtx, key, maxVersions)
 				if err != nil {
 					return goutils.NewPersistenceError("failed to define new data record", err, true)
+				}
+			} else if maxVersions != nil &&
+				!recordEntry.SameVersionLimit(maxVersions) {
+				// The new version is written under the limit the caller asked for
+				recordEntry, err = dbClient.UpdateRecordVersionLimits(
+					dbCtx, recordEntry.ID, maxVersions,
+				)
+				if err != nil {
+					return goutils.NewPersistenceError(
+						fmt.Sprintf("failed to change version limit of key '%s'", key), err, true,
+					)
 				}
 			}
 
@@ -385,4 +454,92 @@ func (s *protectedKVStore) DeleteKey(
 	}
 
 	return nil
+}
+
+/*
+UpdateMaxKeyVersions change the most versions a key keeps
+
+The new limit is enforced at once: if the key holds more versions than it allows, the oldest
+are pruned.
+
+	@param ctx context.Context - execution context
+	@param key string - key
+	@param maxVersions *int - the most versions the key keeps; nil removes the limit. When
+	    set, it must be at least 1.
+	@param activeDBClient Database - existing database transaction
+	@returns the updated record
+*/
+func (s *protectedKVStore) UpdateMaxKeyVersions(
+	ctx context.Context, key string, maxVersions *int, activeDBClient db.Database,
+) (models.Record, error) {
+	var recordEntry models.Record
+
+	if dbErr := db.ActiveSessionWrapper(
+		ctx, activeDBClient, s.persistence, func(dbCtx context.Context, dbClient db.Database) error {
+			var err error
+
+			recordEntry, err = dbClient.GetRecordByName(dbCtx, key)
+			if err != nil {
+				return goutils.NewPersistenceError(fmt.Sprintf("failed to find key '%s'", key), err, true)
+			}
+
+			recordEntry, err = dbClient.UpdateRecordVersionLimits(dbCtx, recordEntry.ID, maxVersions)
+			if err != nil {
+				return goutils.NewPersistenceError(
+					fmt.Sprintf("failed to change version limit of key '%s'", key), err, true,
+				)
+			}
+			return nil
+		},
+	); dbErr != nil {
+		return models.Record{}, models.NewKVStoreError(
+			fmt.Sprintf("failed to update key '%s' version limit", key), dbErr, true,
+		)
+	}
+
+	return recordEntry, nil
+}
+
+/*
+RenameKey give a key a new name
+
+The key keeps its record ID, its version limit and every version, and each version still
+decrypts. Renaming a key to the name it already has changes nothing. A name already in use
+by another key fails with a goutils.ConsistencyError.
+
+	@param ctx context.Context - execution context
+	@param key string - key
+	@param newKey string - the key's new name
+	@param activeDBClient Database - existing database transaction
+	@returns the updated record
+*/
+func (s *protectedKVStore) RenameKey(
+	ctx context.Context, key string, newKey string, activeDBClient db.Database,
+) (models.Record, error) {
+	var recordEntry models.Record
+
+	if dbErr := db.ActiveSessionWrapper(
+		ctx, activeDBClient, s.persistence, func(dbCtx context.Context, dbClient db.Database) error {
+			var err error
+
+			recordEntry, err = dbClient.GetRecordByName(dbCtx, key)
+			if err != nil {
+				return goutils.NewPersistenceError(fmt.Sprintf("failed to find key '%s'", key), err, true)
+			}
+
+			recordEntry, err = dbClient.UpdateRecordName(dbCtx, recordEntry.ID, newKey)
+			if err != nil {
+				return goutils.NewPersistenceError(
+					fmt.Sprintf("failed to rename key '%s' to '%s'", key, newKey), err, true,
+				)
+			}
+			return nil
+		},
+	); dbErr != nil {
+		return models.Record{}, models.NewKVStoreError(
+			fmt.Sprintf("failed to rename key '%s'", key), dbErr, true,
+		)
+	}
+
+	return recordEntry, nil
 }

@@ -22,11 +22,13 @@ nonce.
 - **Values are encrypted at rest.** Plain text is never written to the database, and the
   symmetric key material itself is stored only in wrapped form.
 - **Values are versioned.** Recording a key appends a new version rather than overwriting
-  the previous one. History is retained until the record is deleted.
+  the previous one. History is retained until the record is deleted, or until a version
+  limit on the record ages out its oldest versions.
 - **Values are bound to their row.** A cipher text cannot be moved to a different record, a
   different version, or re-associated with a different key without failing authentication.
-- **Lifecycle events are audited.** Key creation, retirement and deletion, record creation
-  and deletion, and rotation boundaries land in an append-only table.
+- **Lifecycle events are audited.** Key creation, retirement and deletion, record creation,
+  deletion and renames, version limit changes, pruned versions, and rotation boundaries land
+  in an append-only table.
 
 ## What it is not
 
@@ -140,7 +142,7 @@ if err != nil {
 }
 
 // Write. The trailing nil means "open your own transaction"
-_, version, err := kvStore.RecordKeyValue(ctx, "api-token", []byte("s3cret"), time.Now(), nil)
+_, version, err := kvStore.RecordKeyValue(ctx, "api-token", []byte("s3cret"), time.Now(), nil, nil)
 
 // Read it back
 value, err := kvStore.GetValueOfKeyAtVersionID(ctx, version.ID, nil)
@@ -182,6 +184,48 @@ current, err := kvStore.GetValueOfKeyAtVersion(ctx, versions[0], nil)
 Deleting a key deletes its versions with it. There is no way to delete one version of a
 live key through the KV API.
 
+### Bounding a key's history
+
+A key keeps every version by default. A key whose value you replace on a schedule — a token
+you re-record every hour — grows without bound, and every one of those versions is
+re-encrypted by each encryption key rotation. Give the key a version limit and the oldest
+versions are pruned once the count goes past it:
+
+```go
+keep := 5
+
+// Set the limit as you write. A new key is created with it; an existing key with a
+// different limit has it changed before the value is written.
+_, _, err := kvStore.RecordKeyValue(ctx, "api-token", token, time.Now(), &keep, nil)
+
+// Or change it without writing a value. nil removes the limit.
+_, err = kvStore.UpdateMaxKeyVersions(ctx, "api-token", &keep, nil)
+```
+
+Passing `nil` to `RecordKeyValue` leaves the key's limit as it is, so removing a limit takes
+`UpdateMaxKeyVersions`. A new limit applies at once, and to every write after it. "Oldest"
+means the earliest version ID, not the earliest timestamp you passed to `RecordKeyValue`.
+Each prune and each limit change is audited. See
+[DESIGN §9.3](DESIGN.md#93-bounded-version-history).
+
+### Renaming a key
+
+`RenameKey` gives a key a new name. The key keeps its version history and its version limit,
+and every version still decrypts: a version's cipher text is bound to its record ID, not to
+its name. Afterwards the old name is free for a new key.
+
+```go
+_, err := kvStore.RenameKey(ctx, "api-token", "billing-api-token", nil)
+
+var taken goutils.ConsistencyError
+if errors.As(err, &taken) {
+    // another key already has that name
+}
+```
+
+Renaming a key to the name it already has does nothing. Each rename is audited with the old
+and new names. See [DESIGN §9.4](DESIGN.md#94-renaming-a-record).
+
 ### Composing with your own transaction
 
 Every `store` method takes a trailing `activeDBClient`. Passing `nil` means "open your own
@@ -190,7 +234,7 @@ secret and the application rows that refer to it commit or roll back together:
 
 ```go
 err := dbClient.UseDatabaseInTransaction(ctx, func(ctx context.Context, tx db.Database) error {
-    if _, _, err := kvStore.RecordKeyValue(ctx, "api-token", secret, time.Now(), tx); err != nil {
+    if _, _, err := kvStore.RecordKeyValue(ctx, "api-token", secret, time.Now(), nil, tx); err != nil {
         return err
     }
     return myOwnWrite(ctx, tx) // your rows, same transaction

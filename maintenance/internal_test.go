@@ -177,7 +177,7 @@ func TestCloseDEKRotationRefusesWhileVersionsRemain(t *testing.T) {
 	// A value, so the key has a record version pointing at it
 	kvStore, err := store.NewProtectedKVStore(utCtx, fixture.persistence, fixture.engine)
 	assert.Nil(err)
-	_, _, err = kvStore.RecordKeyValue(utCtx, "alpha", []byte("one"), time.Now().UTC(), nil)
+	_, _, err = kvStore.RecordKeyValue(utCtx, "alpha", []byte("one"), time.Now().UTC(), nil, nil)
 	assert.Nil(err)
 
 	active := fixture.keys(utCtx, t)[0]

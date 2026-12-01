@@ -3,6 +3,7 @@ package db_test
 import (
 	"context"
 	"fmt"
+	"sort"
 	"testing"
 	"time"
 
@@ -51,7 +52,7 @@ func TestDBCreateDataRecordVersion(t *testing.T) {
 	var rec1 models.Record
 	rec1Name := uuid.NewString()
 	err = uut.UseDatabaseInTransaction(utCtx, func(ctx context.Context, dbClient db.Database) error {
-		r, err := dbClient.DefineNewRecord(ctx, rec1Name)
+		r, err := dbClient.DefineNewRecord(ctx, rec1Name, nil)
 		if err != nil {
 			return err
 		}
@@ -185,7 +186,7 @@ func TestDBCreateDataRecordVersionDelete(t *testing.T) {
 	var rec1 models.Record
 	rec1Name := uuid.NewString()
 	err = uut.UseDatabaseInTransaction(utCtx, func(ctx context.Context, dbClient db.Database) error {
-		r, err := dbClient.DefineNewRecord(ctx, rec1Name)
+		r, err := dbClient.DefineNewRecord(ctx, rec1Name, nil)
 		if err != nil {
 			return err
 		}
@@ -198,7 +199,7 @@ func TestDBCreateDataRecordVersionDelete(t *testing.T) {
 	var rec2 models.Record
 	rec2Name := uuid.NewString()
 	err = uut.UseDatabaseInTransaction(utCtx, func(ctx context.Context, dbClient db.Database) error {
-		r, err := dbClient.DefineNewRecord(ctx, rec2Name)
+		r, err := dbClient.DefineNewRecord(ctx, rec2Name, nil)
 		if err != nil {
 			return err
 		}
@@ -358,7 +359,7 @@ func TestDBListDataRecordVersion(t *testing.T) {
 	rec2Name := uuid.NewString()
 
 	err = uut.UseDatabaseInTransaction(utCtx, func(ctx context.Context, dbClient db.Database) error {
-		r, err := dbClient.DefineNewRecord(ctx, rec1Name)
+		r, err := dbClient.DefineNewRecord(ctx, rec1Name, nil)
 		if err != nil {
 			return err
 		}
@@ -368,7 +369,7 @@ func TestDBListDataRecordVersion(t *testing.T) {
 	assert.Nil(err)
 
 	err = uut.UseDatabaseInTransaction(utCtx, func(ctx context.Context, dbClient db.Database) error {
-		r, err := dbClient.DefineNewRecord(ctx, rec2Name)
+		r, err := dbClient.DefineNewRecord(ctx, rec2Name, nil)
 		if err != nil {
 			return err
 		}
@@ -577,10 +578,10 @@ func TestDBCountRecordVersions(t *testing.T) {
 	assert.Nil(uut.UseDatabaseInTransaction(
 		utCtx, func(ctx context.Context, dbClient db.Database) error {
 			var err error
-			if recordA, err = dbClient.DefineNewRecord(ctx, uuid.NewString()); err != nil {
+			if recordA, err = dbClient.DefineNewRecord(ctx, uuid.NewString(), nil); err != nil {
 				return err
 			}
-			recordB, err = dbClient.DefineNewRecord(ctx, uuid.NewString())
+			recordB, err = dbClient.DefineNewRecord(ctx, uuid.NewString(), nil)
 			return err
 		},
 	))
@@ -639,4 +640,365 @@ func TestDBCountRecordVersions(t *testing.T) {
 	// An unknown key matches nothing
 	unknown := uuid.NewString()
 	assert.EqualValues(0, count(db.RecordVersionQueryFilter{TargetEncKeyID: &unknown}))
+}
+
+// recordFixture a READY database with one encryption key, for exercising records and their
+// versions
+type recordFixture struct {
+	utCtx context.Context
+	t     *testing.T
+	uut   db.Client
+	key   models.EncryptionKey
+}
+
+// newRecordFixture prepare a READY database holding one encryption key
+func newRecordFixture(utCtx context.Context, t *testing.T) recordFixture {
+	uut := newTestDBClient(utCtx, t)
+	markSystemReady(utCtx, t, uut)
+
+	fixture := recordFixture{utCtx: utCtx, t: t, uut: uut}
+	assert.Nil(t, uut.UseDatabaseInTransaction(
+		utCtx, func(ctx context.Context, dbClient db.Database) error {
+			var err error
+			fixture.key, err = dbClient.RecordEncryptionKey(
+				ctx, []byte(uuid.NewString()), testKekID,
+			)
+			return err
+		},
+	))
+	return fixture
+}
+
+// defineRecord define a record with the given version limit
+func (f recordFixture) defineRecord(name string, maxVersions *int) models.Record {
+	var record models.Record
+	assert.Nil(f.t, f.uut.UseDatabaseInTransaction(
+		f.utCtx, func(ctx context.Context, dbClient db.Database) error {
+			var err error
+			record, err = dbClient.DefineNewRecord(ctx, name, maxVersions)
+			return err
+		},
+	))
+	return record
+}
+
+// writeVersion define one new version of a record, each in its own transaction the way a
+// KV store write would, and return its ID
+func (f recordFixture) writeVersion(record models.Record) string {
+	versionID := db.NewRecordVersionID()
+	assert.Nil(f.t, f.uut.UseDatabaseInTransaction(
+		f.utCtx, func(ctx context.Context, dbClient db.Database) error {
+			_, err := dbClient.DefineNewVersionForRecord(
+				ctx, record, versionID, f.key,
+				[]byte(uuid.NewString()), []byte(uuid.NewString()), time.Now().UTC(),
+			)
+			return err
+		},
+	))
+	return versionID
+}
+
+// updateLimit change a record's version limit
+func (f recordFixture) updateLimit(
+	recordID string, maxVersions *int,
+) (models.Record, error) {
+	var record models.Record
+	err := f.uut.UseDatabaseInTransaction(
+		f.utCtx, func(ctx context.Context, dbClient db.Database) error {
+			var err error
+			record, err = dbClient.UpdateRecordVersionLimits(ctx, recordID, maxVersions)
+			return err
+		},
+	)
+	return record, err
+}
+
+// renameRecord give a record a new name
+func (f recordFixture) renameRecord(recordID string, newName string) (models.Record, error) {
+	var record models.Record
+	err := f.uut.UseDatabaseInTransaction(
+		f.utCtx, func(ctx context.Context, dbClient db.Database) error {
+			var err error
+			record, err = dbClient.UpdateRecordName(ctx, recordID, newName)
+			return err
+		},
+	)
+	return record, err
+}
+
+// recordByName find a record by its name
+func (f recordFixture) recordByName(name string) (models.Record, error) {
+	var record models.Record
+	err := f.uut.UseDatabaseInTransaction(
+		f.utCtx, func(ctx context.Context, dbClient db.Database) error {
+			var err error
+			record, err = dbClient.GetRecordByName(ctx, name)
+			return err
+		},
+	)
+	return record, err
+}
+
+// storedRecord read a record back
+func (f recordFixture) storedRecord(recordID string) models.Record {
+	var record models.Record
+	assert.Nil(f.t, f.uut.UseDatabaseInTransaction(
+		f.utCtx, func(ctx context.Context, dbClient db.Database) error {
+			var err error
+			record, err = dbClient.GetRecord(ctx, recordID)
+			return err
+		},
+	))
+	return record
+}
+
+// survivingVersionIDs the IDs of a record's versions, oldest first
+func (f recordFixture) survivingVersionIDs(record models.Record) []string {
+	ids := []string{}
+	assert.Nil(f.t, f.uut.UseDatabaseInTransaction(
+		f.utCtx, func(ctx context.Context, dbClient db.Database) error {
+			versions, err := dbClient.ListVersionsOfOneRecord(
+				ctx, record, db.RecordVersionQueryFilter{},
+			)
+			for _, version := range versions {
+				ids = append(ids, version.ID)
+			}
+			return err
+		},
+	))
+	// Version IDs are ULIDs, so sorting them puts the versions in the order they were made
+	sort.Strings(ids)
+	return ids
+}
+
+// pruneEvents the version prune audit events, oldest first
+func (f recordFixture) pruneEvents() []models.SystemEventRecordVersionsPruned {
+	result := []models.SystemEventRecordVersionsPruned{}
+	for _, metadata := range f.parsedEvents(models.SystemEventTypePruneRecordVersions) {
+		parsed, ok := metadata.(models.SystemEventRecordVersionsPruned)
+		assert.True(f.t, ok)
+		result = append(result, parsed)
+	}
+	return result
+}
+
+// limitChangeEvents the version limit change audit events, oldest first
+func (f recordFixture) limitChangeEvents() []models.SystemEventRecordVersionLimitChanged {
+	result := []models.SystemEventRecordVersionLimitChanged{}
+	for _, metadata := range f.parsedEvents(models.SystemEventTypeUpdateRecordVersionLimit) {
+		parsed, ok := metadata.(models.SystemEventRecordVersionLimitChanged)
+		assert.True(f.t, ok)
+		result = append(result, parsed)
+	}
+	return result
+}
+
+// renameEvents the record rename audit events, oldest first
+func (f recordFixture) renameEvents() []models.SystemEventRecordRenamed {
+	result := []models.SystemEventRecordRenamed{}
+	for _, metadata := range f.parsedEvents(models.SystemEventTypeRenameRecord) {
+		parsed, ok := metadata.(models.SystemEventRecordRenamed)
+		assert.True(f.t, ok)
+		result = append(result, parsed)
+	}
+	return result
+}
+
+// parsedEvents the parsed metadata of every audit event of one type, oldest first
+func (f recordFixture) parsedEvents(eventType models.SystemEventTypeENUMType) []interface{} {
+	var events []models.SystemEventAudit
+	assert.Nil(f.t, f.uut.UseDatabaseInTransaction(
+		f.utCtx, func(ctx context.Context, dbClient db.Database) error {
+			var err error
+			events, err = dbClient.ListSystemEvents(ctx, db.SystemEventQueryFilter{
+				EventTypes: []models.SystemEventTypeENUMType{eventType},
+			})
+			return err
+		},
+	))
+
+	validate := newTestValidator(f.t)
+	result := []interface{}{}
+	for _, event := range events {
+		metadata, err := event.ParseMetadata(validate)
+		assert.Nil(f.t, err)
+		result = append(result, metadata)
+	}
+	return result
+}
+
+// TestDBVersionLimitPrunesOnWrite verifies that writing a version past a record's limit
+// prunes the oldest versions, audits each prune, and leaves records without a limit alone.
+func TestDBVersionLimitPrunesOnWrite(t *testing.T) {
+	assert := assert.New(t)
+	log.SetLevel(log.DebugLevel)
+
+	utCtx := context.Background()
+	fixture := newRecordFixture(utCtx, t)
+
+	limit := 2
+	boundedName := uuid.NewString()
+	bounded := fixture.defineRecord(boundedName, &limit)
+	unbounded := fixture.defineRecord(uuid.NewString(), nil)
+
+	boundedWritten := []string{}
+	unboundedWritten := []string{}
+	for idx := 0; idx < 4; idx++ {
+		boundedWritten = append(boundedWritten, fixture.writeVersion(bounded))
+		unboundedWritten = append(unboundedWritten, fixture.writeVersion(unbounded))
+
+		// The newest versions survive, up to the limit
+		keep := max(0, len(boundedWritten)-limit)
+		assert.Equal(boundedWritten[keep:], fixture.survivingVersionIDs(bounded), "write %d", idx)
+
+		// A record without a limit keeps everything, even beside one which is pruned
+		assert.Equal(unboundedWritten, fixture.survivingVersionIDs(unbounded), "write %d", idx)
+	}
+
+	// Each write past the limit pruned exactly the one version it pushed out
+	prunes := fixture.pruneEvents()
+	if assert.Len(prunes, 2) {
+		for idx, prune := range prunes {
+			assert.Equal(bounded.ID, prune.RecordID)
+			assert.Equal(boundedName, prune.RecordName)
+			assert.Equal([]string{boundedWritten[idx]}, prune.VersionIDs)
+		}
+	}
+
+	// A limit set when the record is defined is not a limit change
+	assert.Empty(fixture.limitChangeEvents())
+
+	// The caller's copy of the record is not the policy: a stale copy without the limit
+	// still has the stored limit enforced
+	stale := bounded
+	stale.MaxVersions = nil
+	boundedWritten = append(boundedWritten, fixture.writeVersion(stale))
+	assert.Equal(boundedWritten[len(boundedWritten)-limit:], fixture.survivingVersionIDs(bounded))
+	assert.Len(fixture.pruneEvents(), 3)
+}
+
+// TestDBUpdateRecordVersionLimits verifies that changing a record's version limit is
+// enforced at once and on every later write, and that each change is audited.
+func TestDBUpdateRecordVersionLimits(t *testing.T) {
+	assert := assert.New(t)
+	log.SetLevel(log.DebugLevel)
+
+	utCtx := context.Background()
+	fixture := newRecordFixture(utCtx, t)
+
+	recordName := uuid.NewString()
+	record := fixture.defineRecord(recordName, nil)
+
+	written := []string{}
+	for idx := 0; idx < 5; idx++ {
+		written = append(written, fixture.writeVersion(record))
+	}
+	assert.Equal(written, fixture.survivingVersionIDs(record))
+
+	two, four := 2, 4
+
+	// Case 0: setting a limit below the current count prunes at once
+	{
+		updated, err := fixture.updateLimit(record.ID, &two)
+		assert.Nil(err)
+		if assert.NotNil(updated.MaxVersions) {
+			assert.Equal(2, *updated.MaxVersions)
+		}
+		if stored := fixture.storedRecord(record.ID); assert.NotNil(stored.MaxVersions) {
+			assert.Equal(2, *stored.MaxVersions)
+		}
+
+		assert.Equal(written[3:], fixture.survivingVersionIDs(record))
+
+		// One prune event lists every version removed, oldest first
+		prunes := fixture.pruneEvents()
+		if assert.Len(prunes, 1) {
+			assert.Equal(record.ID, prunes[0].RecordID)
+			assert.Equal(recordName, prunes[0].RecordName)
+			assert.Equal(written[:3], prunes[0].VersionIDs)
+		}
+
+		changes := fixture.limitChangeEvents()
+		if assert.Len(changes, 1) {
+			assert.Equal(record.ID, changes[0].RecordID)
+			assert.Equal(recordName, changes[0].RecordName)
+			assert.Nil(changes[0].OldMaxVersions)
+			if assert.NotNil(changes[0].NewMaxVersions) {
+				assert.Equal(2, *changes[0].NewMaxVersions)
+			}
+		}
+	}
+
+	// Case 1: setting the same limit again changes nothing, so audits nothing
+	{
+		_, err := fixture.updateLimit(record.ID, &two)
+		assert.Nil(err)
+		assert.Len(fixture.pruneEvents(), 1)
+		assert.Len(fixture.limitChangeEvents(), 1)
+	}
+
+	// Case 2: raising the limit prunes nothing now, and later writes stop at the new limit
+	{
+		_, err := fixture.updateLimit(record.ID, &four)
+		assert.Nil(err)
+		assert.Equal(written[3:], fixture.survivingVersionIDs(record))
+		assert.Len(fixture.pruneEvents(), 1)
+
+		changes := fixture.limitChangeEvents()
+		if assert.Len(changes, 2) {
+			if assert.NotNil(changes[1].OldMaxVersions) {
+				assert.Equal(2, *changes[1].OldMaxVersions)
+			}
+			if assert.NotNil(changes[1].NewMaxVersions) {
+				assert.Equal(4, *changes[1].NewMaxVersions)
+			}
+		}
+
+		for idx := 0; idx < 3; idx++ {
+			written = append(written, fixture.writeVersion(record))
+		}
+		assert.Equal(written[len(written)-4:], fixture.survivingVersionIDs(record))
+
+		prunes := fixture.pruneEvents()
+		if assert.Len(prunes, 2) {
+			assert.Equal([]string{written[3]}, prunes[1].VersionIDs)
+		}
+	}
+
+	// Case 3: clearing the limit keeps every version written after it
+	{
+		updated, err := fixture.updateLimit(record.ID, nil)
+		assert.Nil(err)
+		assert.Nil(updated.MaxVersions)
+		assert.Nil(fixture.storedRecord(record.ID).MaxVersions)
+
+		changes := fixture.limitChangeEvents()
+		if assert.Len(changes, 3) {
+			if assert.NotNil(changes[2].OldMaxVersions) {
+				assert.Equal(4, *changes[2].OldMaxVersions)
+			}
+			assert.Nil(changes[2].NewMaxVersions)
+		}
+
+		before := fixture.survivingVersionIDs(record)
+		before = append(before, fixture.writeVersion(record), fixture.writeVersion(record))
+		assert.Equal(before, fixture.survivingVersionIDs(record))
+		assert.Len(fixture.pruneEvents(), 2)
+	}
+
+	// Case 4: a limit below 1 is refused, and leaves the record as it was
+	for _, limit := range []int{0, -1} {
+		before := fixture.survivingVersionIDs(record)
+		_, err := fixture.updateLimit(record.ID, &limit)
+		assert.ErrorAs(err, &goutils.ValidationError{}, "limit %d", limit)
+		assert.Nil(fixture.storedRecord(record.ID).MaxVersions)
+		assert.Equal(before, fixture.survivingVersionIDs(record))
+		assert.Len(fixture.limitChangeEvents(), 3)
+	}
+
+	// Case 5: an unknown record is reported as not found
+	{
+		_, err := fixture.updateLimit(uuid.NewString(), &two)
+		assert.ErrorAs(err, &goutils.NotFoundError{})
+	}
 }

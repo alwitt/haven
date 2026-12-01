@@ -229,7 +229,7 @@ func TestKVStoreRecordNewKey(t *testing.T) {
 		assert.True(ok)
 	}).Return(testVersion, nil).Once()
 	theRecord, theVersion, err := uut.RecordKeyValue(
-		utCtx, testKey, []byte(testValue), timestamp, mockDatabase,
+		utCtx, testKey, []byte(testValue), timestamp, nil, mockDatabase,
 	)
 	assert.Nil(err)
 	assert.Equal(testRecord, theRecord)
@@ -273,6 +273,7 @@ func TestKVStoreRecordKeyValueRecordLookup(t *testing.T) {
 			"DefineNewRecord",
 			mock.AnythingOfType("context.backgroundCtx"),
 			testKey,
+			(*int)(nil),
 		).Return(testRecord, nil).Once()
 		mockCrypto.On(
 			"EncryptData",
@@ -295,7 +296,7 @@ func TestKVStoreRecordKeyValueRecordLookup(t *testing.T) {
 			timestamp,
 		).Return(testVersion, nil).Once()
 		theRecord, theVersion, err := uut.RecordKeyValue(
-			utCtx, testKey, []byte(testValue), timestamp, mockDatabase,
+			utCtx, testKey, []byte(testValue), timestamp, nil, mockDatabase,
 		)
 		assert.Nil(err)
 		assert.Equal(testRecord, theRecord)
@@ -312,7 +313,7 @@ func TestKVStoreRecordKeyValueRecordLookup(t *testing.T) {
 			testKey,
 		).Return(models.Record{}, goutils.NewSQLError("connection lost", nil, false)).Once()
 		_, _, err := uut.RecordKeyValue(
-			utCtx, testKey, []byte(uuid.NewString()), timestamp, mockDatabase,
+			utCtx, testKey, []byte(uuid.NewString()), timestamp, nil, mockDatabase,
 		)
 		assert.Error(err)
 	}
@@ -320,7 +321,7 @@ func TestKVStoreRecordKeyValueRecordLookup(t *testing.T) {
 	// Case 2: an empty value is refused before any persistence or crypto call
 	{
 		for _, value := range [][]byte{nil, {}} {
-			_, _, err := uut.RecordKeyValue(utCtx, uuid.NewString(), value, timestamp, mockDatabase)
+			_, _, err := uut.RecordKeyValue(utCtx, uuid.NewString(), value, timestamp, nil, mockDatabase)
 			assert.ErrorContains(err, "is empty")
 		}
 	}
@@ -441,6 +442,197 @@ func TestKVStoreDeleteKey(t *testing.T) {
 	assert.Nil(uut.DeleteKey(utCtx, testKey, mockDatabase))
 }
 
+// TestKVStoreRecordKeyValueVersionLimit covers how RecordKeyValue applies a version limit:
+// a new key is created with it, an existing key has it changed only when it differs and
+// before the value is written, and nil leaves an existing key's limit alone.
+//
+// No UpdateRecordVersionLimits expectation is registered where the limit must stay as it
+// is, so a call there fails the test.
+func TestKVStoreRecordKeyValueVersionLimit(t *testing.T) {
+	assert := assert.New(t)
+	log.SetLevel(log.DebugLevel)
+
+	utCtx := context.Background()
+	anyCtx := mock.AnythingOfType("context.backgroundCtx")
+
+	uut, mockDatabase, mockCrypto, testEncKey := newTestStore(utCtx, t)
+
+	timestamp := time.Now().UTC()
+	two, three, otherThree := 2, 3, 3
+
+	// expectWrite set up the encryption and the version insert which follow the record step.
+	// The insert matches only the record given, so a write against any other copy of the
+	// record fails the test.
+	expectWrite := func(record models.Record, onInsert func()) models.RecordVersion {
+		version := models.RecordVersion{ID: uuid.NewString(), RecordID: record.ID}
+		mockCrypto.On(
+			"EncryptData", anyCtx, testEncKey.ID, mock.Anything, mock.Anything, mockDatabase,
+		).Return(testEncKey, encryption.EncryptedData{
+			CipherText: []byte(uuid.NewString()), Nonce: []byte(uuid.NewString()),
+		}, nil).Once()
+		mockDatabase.On(
+			"DefineNewVersionForRecord",
+			anyCtx, record, mock.AnythingOfType("string"), testEncKey,
+			mock.Anything, mock.Anything, timestamp,
+		).Run(func(mock.Arguments) {
+			if onInsert != nil {
+				onInsert()
+			}
+		}).Return(version, nil).Once()
+		return version
+	}
+
+	// Case 0: a new key is created with the limit given
+	{
+		testKey := uuid.NewString()
+		created := models.Record{ID: uuid.NewString(), Name: testKey, MaxVersions: &three}
+		mockDatabase.On("GetRecordByName", anyCtx, testKey).
+			Return(models.Record{}, goutils.NewNotFoundError("unknown", nil, false)).Once()
+		mockDatabase.On("DefineNewRecord", anyCtx, testKey, &three).Return(created, nil).Once()
+		version := expectWrite(created, nil)
+
+		theRecord, theVersion, err := uut.RecordKeyValue(
+			utCtx, testKey, []byte(uuid.NewString()), timestamp, &three, mockDatabase,
+		)
+		assert.Nil(err)
+		assert.Equal(created, theRecord)
+		assert.Equal(version, theVersion)
+	}
+
+	// Case 1: an existing key already holding the limit given is left alone. The limits are
+	// compared by value, so a different pointer to the same limit changes nothing.
+	{
+		testKey := uuid.NewString()
+		existing := models.Record{ID: uuid.NewString(), Name: testKey, MaxVersions: &three}
+		mockDatabase.On("GetRecordByName", anyCtx, testKey).Return(existing, nil).Once()
+		expectWrite(existing, nil)
+
+		theRecord, _, err := uut.RecordKeyValue(
+			utCtx, testKey, []byte(uuid.NewString()), timestamp, &otherThree, mockDatabase,
+		)
+		assert.Nil(err)
+		assert.Equal(existing, theRecord)
+	}
+
+	// Case 2: nil leaves an existing key's limit as it is
+	{
+		testKey := uuid.NewString()
+		existing := models.Record{ID: uuid.NewString(), Name: testKey, MaxVersions: &three}
+		mockDatabase.On("GetRecordByName", anyCtx, testKey).Return(existing, nil).Once()
+		expectWrite(existing, nil)
+
+		theRecord, _, err := uut.RecordKeyValue(
+			utCtx, testKey, []byte(uuid.NewString()), timestamp, nil, mockDatabase,
+		)
+		assert.Nil(err)
+		assert.Equal(existing, theRecord)
+	}
+
+	// Case 3: an existing key with a different limit, or none, has the limit changed before
+	// the value is written, and the value is written against the updated record
+	for _, storedLimit := range []*int{nil, &three} {
+		testKey := uuid.NewString()
+		existing := models.Record{ID: uuid.NewString(), Name: testKey, MaxVersions: storedLimit}
+		updated := existing
+		updated.MaxVersions = &two
+
+		limitChanged := false
+		mockDatabase.On("GetRecordByName", anyCtx, testKey).Return(existing, nil).Once()
+		mockDatabase.On("UpdateRecordVersionLimits", anyCtx, existing.ID, &two).
+			Run(func(mock.Arguments) { limitChanged = true }).
+			Return(updated, nil).Once()
+		expectWrite(updated, func() {
+			assert.True(limitChanged, "the limit changes before the value is written")
+		})
+
+		theRecord, _, err := uut.RecordKeyValue(
+			utCtx, testKey, []byte(uuid.NewString()), timestamp, &two, mockDatabase,
+		)
+		assert.Nil(err)
+		assert.Equal(updated, theRecord)
+	}
+}
+
+// TestKVStoreUpdateMaxKeyVersions verifies that changing a key's version limit finds the
+// key by name and hands back the updated record.
+func TestKVStoreUpdateMaxKeyVersions(t *testing.T) {
+	assert := assert.New(t)
+	log.SetLevel(log.DebugLevel)
+
+	utCtx := context.Background()
+	anyCtx := mock.AnythingOfType("context.backgroundCtx")
+
+	uut, mockDatabase, _, _ := newTestStore(utCtx, t)
+
+	testKey := uuid.NewString()
+	four := 4
+	unlimited := models.Record{ID: uuid.NewString(), Name: testKey}
+	limited := unlimited
+	limited.MaxVersions = &four
+
+	// Case 0: set a limit
+	{
+		mockDatabase.On("GetRecordByName", anyCtx, testKey).Return(unlimited, nil).Once()
+		mockDatabase.On("UpdateRecordVersionLimits", anyCtx, unlimited.ID, &four).
+			Return(limited, nil).Once()
+
+		theRecord, err := uut.UpdateMaxKeyVersions(utCtx, testKey, &four, mockDatabase)
+		assert.Nil(err)
+		assert.Equal(limited, theRecord)
+	}
+
+	// Case 1: nil removes the limit
+	{
+		mockDatabase.On("GetRecordByName", anyCtx, testKey).Return(limited, nil).Once()
+		mockDatabase.On("UpdateRecordVersionLimits", anyCtx, limited.ID, (*int)(nil)).
+			Return(unlimited, nil).Once()
+
+		theRecord, err := uut.UpdateMaxKeyVersions(utCtx, testKey, nil, mockDatabase)
+		assert.Nil(err)
+		assert.Equal(unlimited, theRecord)
+	}
+}
+
+// TestKVStoreRenameKey verifies that renaming a key finds it by name, hands back the renamed
+// record, and lets a caller tell a name already in use apart from other failures.
+func TestKVStoreRenameKey(t *testing.T) {
+	assert := assert.New(t)
+	log.SetLevel(log.DebugLevel)
+
+	utCtx := context.Background()
+	anyCtx := mock.AnythingOfType("context.backgroundCtx")
+
+	uut, mockDatabase, _, _ := newTestStore(utCtx, t)
+
+	testKey := uuid.NewString()
+	newKey := uuid.NewString()
+	original := models.Record{ID: uuid.NewString(), Name: testKey}
+	renamed := original
+	renamed.Name = newKey
+
+	// Case 0: the key is renamed
+	{
+		mockDatabase.On("GetRecordByName", anyCtx, testKey).Return(original, nil).Once()
+		mockDatabase.On("UpdateRecordName", anyCtx, original.ID, newKey).
+			Return(renamed, nil).Once()
+
+		theRecord, err := uut.RenameKey(utCtx, testKey, newKey, mockDatabase)
+		assert.Nil(err)
+		assert.Equal(renamed, theRecord)
+	}
+
+	// Case 1: a name already in use is still recognizable through the store's wrapping
+	{
+		mockDatabase.On("GetRecordByName", anyCtx, testKey).Return(original, nil).Once()
+		mockDatabase.On("UpdateRecordName", anyCtx, original.ID, newKey).
+			Return(models.Record{}, goutils.NewConsistencyError("name in use", nil, false)).Once()
+
+		_, err := uut.RenameKey(utCtx, testKey, newKey, mockDatabase)
+		assert.ErrorAs(err, &models.KVStoreError{})
+		assert.ErrorAs(err, &goutils.ConsistencyError{})
+	}
+}
+
 // assertStoreBoundaryError verify a failure is stamped at the store's public boundary while
 // the cause underneath it stays reachable.
 //
@@ -528,6 +720,8 @@ func TestKVStoreOperationsReportTheirCause(t *testing.T) {
 		ID: uuid.NewString(), RecordID: uuid.NewString(), EncKeyID: uuid.NewString(),
 	}
 	faultRecord := models.Record{ID: faultVersion.RecordID, Name: faultKey}
+	faultLimit := 2
+	faultNewKey := "beta"
 
 	tests := []struct {
 		name  string
@@ -543,12 +737,12 @@ func TestKVStoreOperationsReportTheirCause(t *testing.T) {
 			) {
 				mockDatabase.On("GetRecordByName", anyCtx, faultKey).
 					Return(models.Record{}, goutils.NewNotFoundError("no such record", nil, false)).Once()
-				mockDatabase.On("DefineNewRecord", anyCtx, faultKey).
+				mockDatabase.On("DefineNewRecord", anyCtx, faultKey, (*int)(nil)).
 					Return(models.Record{}, injected).Once()
 			},
 			drive: func(uut store.ProtectedKVStore, mockDatabase *mockdb.Database) error {
 				_, _, err := uut.RecordKeyValue(
-					utCtx, faultKey, []byte("a value"), time.Now().UTC(), mockDatabase,
+					utCtx, faultKey, []byte("a value"), time.Now().UTC(), nil, mockDatabase,
 				)
 				return err
 			},
@@ -567,7 +761,7 @@ func TestKVStoreOperationsReportTheirCause(t *testing.T) {
 			},
 			drive: func(uut store.ProtectedKVStore, mockDatabase *mockdb.Database) error {
 				_, _, err := uut.RecordKeyValue(
-					utCtx, faultKey, []byte("a value"), time.Now().UTC(), mockDatabase,
+					utCtx, faultKey, []byte("a value"), time.Now().UTC(), nil, mockDatabase,
 				)
 				return err
 			},
@@ -593,7 +787,7 @@ func TestKVStoreOperationsReportTheirCause(t *testing.T) {
 			},
 			drive: func(uut store.ProtectedKVStore, mockDatabase *mockdb.Database) error {
 				_, _, err := uut.RecordKeyValue(
-					utCtx, faultKey, []byte("a value"), time.Now().UTC(), mockDatabase,
+					utCtx, faultKey, []byte("a value"), time.Now().UTC(), nil, mockDatabase,
 				)
 				return err
 			},
@@ -706,6 +900,86 @@ func TestKVStoreOperationsReportTheirCause(t *testing.T) {
 			},
 			drive: func(uut store.ProtectedKVStore, mockDatabase *mockdb.Database) error {
 				return uut.DeleteKey(utCtx, faultKey, mockDatabase)
+			},
+			names: faultKey,
+		},
+		{
+			name: "recording a value cannot change the key's version limit",
+			wire: func(
+				mockDatabase *mockdb.Database, _ *mockencryption.CryptographyEngine,
+				_ models.EncryptionKey,
+			) {
+				mockDatabase.On("GetRecordByName", anyCtx, faultKey).Return(faultRecord, nil).Once()
+				mockDatabase.On("UpdateRecordVersionLimits", anyCtx, faultRecord.ID, &faultLimit).
+					Return(models.Record{}, injected).Once()
+			},
+			drive: func(uut store.ProtectedKVStore, mockDatabase *mockdb.Database) error {
+				_, _, err := uut.RecordKeyValue(
+					utCtx, faultKey, []byte("a value"), time.Now().UTC(), &faultLimit, mockDatabase,
+				)
+				return err
+			},
+			names: faultKey,
+		},
+		{
+			name: "changing a key's version limit cannot find the key",
+			wire: func(
+				mockDatabase *mockdb.Database, _ *mockencryption.CryptographyEngine,
+				_ models.EncryptionKey,
+			) {
+				mockDatabase.On("GetRecordByName", anyCtx, faultKey).
+					Return(models.Record{}, injected).Once()
+			},
+			drive: func(uut store.ProtectedKVStore, mockDatabase *mockdb.Database) error {
+				_, err := uut.UpdateMaxKeyVersions(utCtx, faultKey, &faultLimit, mockDatabase)
+				return err
+			},
+			names: faultKey,
+		},
+		{
+			name: "changing a key's version limit cannot apply it",
+			wire: func(
+				mockDatabase *mockdb.Database, _ *mockencryption.CryptographyEngine,
+				_ models.EncryptionKey,
+			) {
+				mockDatabase.On("GetRecordByName", anyCtx, faultKey).Return(faultRecord, nil).Once()
+				mockDatabase.On("UpdateRecordVersionLimits", anyCtx, faultRecord.ID, &faultLimit).
+					Return(models.Record{}, injected).Once()
+			},
+			drive: func(uut store.ProtectedKVStore, mockDatabase *mockdb.Database) error {
+				_, err := uut.UpdateMaxKeyVersions(utCtx, faultKey, &faultLimit, mockDatabase)
+				return err
+			},
+			names: faultKey,
+		},
+		{
+			name: "renaming a key cannot find it",
+			wire: func(
+				mockDatabase *mockdb.Database, _ *mockencryption.CryptographyEngine,
+				_ models.EncryptionKey,
+			) {
+				mockDatabase.On("GetRecordByName", anyCtx, faultKey).
+					Return(models.Record{}, injected).Once()
+			},
+			drive: func(uut store.ProtectedKVStore, mockDatabase *mockdb.Database) error {
+				_, err := uut.RenameKey(utCtx, faultKey, faultNewKey, mockDatabase)
+				return err
+			},
+			names: faultKey,
+		},
+		{
+			name: "renaming a key cannot apply the new name",
+			wire: func(
+				mockDatabase *mockdb.Database, _ *mockencryption.CryptographyEngine,
+				_ models.EncryptionKey,
+			) {
+				mockDatabase.On("GetRecordByName", anyCtx, faultKey).Return(faultRecord, nil).Once()
+				mockDatabase.On("UpdateRecordName", anyCtx, faultRecord.ID, faultNewKey).
+					Return(models.Record{}, injected).Once()
+			},
+			drive: func(uut store.ProtectedKVStore, mockDatabase *mockdb.Database) error {
+				_, err := uut.RenameKey(utCtx, faultKey, faultNewKey, mockDatabase)
+				return err
 			},
 			names: faultKey,
 		},
