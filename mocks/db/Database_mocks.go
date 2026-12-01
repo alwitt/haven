@@ -107,8 +107,8 @@ func (_c *Database_CountRecordVersions_Call) RunAndReturn(run func(ctx context.C
 }
 
 // DefineNewRecord provides a mock function for the type Database
-func (_mock *Database) DefineNewRecord(ctx context.Context, name string) (models.Record, error) {
-	ret := _mock.Called(ctx, name)
+func (_mock *Database) DefineNewRecord(ctx context.Context, name string, maxVersions *int) (models.Record, error) {
+	ret := _mock.Called(ctx, name, maxVersions)
 
 	if len(ret) == 0 {
 		panic("no return value specified for DefineNewRecord")
@@ -116,16 +116,16 @@ func (_mock *Database) DefineNewRecord(ctx context.Context, name string) (models
 
 	var r0 models.Record
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (models.Record, error)); ok {
-		return returnFunc(ctx, name)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, *int) (models.Record, error)); ok {
+		return returnFunc(ctx, name, maxVersions)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string) models.Record); ok {
-		r0 = returnFunc(ctx, name)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, *int) models.Record); ok {
+		r0 = returnFunc(ctx, name, maxVersions)
 	} else {
 		r0 = ret.Get(0).(models.Record)
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, string) error); ok {
-		r1 = returnFunc(ctx, name)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, *int) error); ok {
+		r1 = returnFunc(ctx, name, maxVersions)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -140,11 +140,12 @@ type Database_DefineNewRecord_Call struct {
 // DefineNewRecord is a helper method to define mock.On call
 //   - ctx context.Context
 //   - name string
-func (_e *Database_Expecter) DefineNewRecord(ctx interface{}, name interface{}) *Database_DefineNewRecord_Call {
-	return &Database_DefineNewRecord_Call{Call: _e.mock.On("DefineNewRecord", ctx, name)}
+//   - maxVersions *int
+func (_e *Database_Expecter) DefineNewRecord(ctx interface{}, name interface{}, maxVersions interface{}) *Database_DefineNewRecord_Call {
+	return &Database_DefineNewRecord_Call{Call: _e.mock.On("DefineNewRecord", ctx, name, maxVersions)}
 }
 
-func (_c *Database_DefineNewRecord_Call) Run(run func(ctx context.Context, name string)) *Database_DefineNewRecord_Call {
+func (_c *Database_DefineNewRecord_Call) Run(run func(ctx context.Context, name string, maxVersions *int)) *Database_DefineNewRecord_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -154,9 +155,14 @@ func (_c *Database_DefineNewRecord_Call) Run(run func(ctx context.Context, name 
 		if args[1] != nil {
 			arg1 = args[1].(string)
 		}
+		var arg2 *int
+		if args[2] != nil {
+			arg2 = args[2].(*int)
+		}
 		run(
 			arg0,
 			arg1,
+			arg2,
 		)
 	})
 	return _c
@@ -167,7 +173,7 @@ func (_c *Database_DefineNewRecord_Call) Return(record models.Record, err error)
 	return _c
 }
 
-func (_c *Database_DefineNewRecord_Call) RunAndReturn(run func(ctx context.Context, name string) (models.Record, error)) *Database_DefineNewRecord_Call {
+func (_c *Database_DefineNewRecord_Call) RunAndReturn(run func(ctx context.Context, name string, maxVersions *int) (models.Record, error)) *Database_DefineNewRecord_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1543,6 +1549,78 @@ func (_c *Database_UpdateEncryptionKeyWrapping_Call) RunAndReturn(run func(ctx c
 	return _c
 }
 
+// UpdateRecordName provides a mock function for the type Database
+func (_mock *Database) UpdateRecordName(ctx context.Context, recordID string, newName string) (models.Record, error) {
+	ret := _mock.Called(ctx, recordID, newName)
+
+	if len(ret) == 0 {
+		panic("no return value specified for UpdateRecordName")
+	}
+
+	var r0 models.Record
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) (models.Record, error)); ok {
+		return returnFunc(ctx, recordID, newName)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) models.Record); ok {
+		r0 = returnFunc(ctx, recordID, newName)
+	} else {
+		r0 = ret.Get(0).(models.Record)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string) error); ok {
+		r1 = returnFunc(ctx, recordID, newName)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Database_UpdateRecordName_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'UpdateRecordName'
+type Database_UpdateRecordName_Call struct {
+	*mock.Call
+}
+
+// UpdateRecordName is a helper method to define mock.On call
+//   - ctx context.Context
+//   - recordID string
+//   - newName string
+func (_e *Database_Expecter) UpdateRecordName(ctx interface{}, recordID interface{}, newName interface{}) *Database_UpdateRecordName_Call {
+	return &Database_UpdateRecordName_Call{Call: _e.mock.On("UpdateRecordName", ctx, recordID, newName)}
+}
+
+func (_c *Database_UpdateRecordName_Call) Run(run func(ctx context.Context, recordID string, newName string)) *Database_UpdateRecordName_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *Database_UpdateRecordName_Call) Return(record models.Record, err error) *Database_UpdateRecordName_Call {
+	_c.Call.Return(record, err)
+	return _c
+}
+
+func (_c *Database_UpdateRecordName_Call) RunAndReturn(run func(ctx context.Context, recordID string, newName string) (models.Record, error)) *Database_UpdateRecordName_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // UpdateRecordVersionEncryption provides a mock function for the type Database
 func (_mock *Database) UpdateRecordVersionEncryption(ctx context.Context, versionID string, encKey models.EncryptionKey, value []byte, nonce []byte) (models.RecordVersion, error) {
 	ret := _mock.Called(ctx, versionID, encKey, value, nonce)
@@ -1623,6 +1701,78 @@ func (_c *Database_UpdateRecordVersionEncryption_Call) Return(recordVersion mode
 }
 
 func (_c *Database_UpdateRecordVersionEncryption_Call) RunAndReturn(run func(ctx context.Context, versionID string, encKey models.EncryptionKey, value []byte, nonce []byte) (models.RecordVersion, error)) *Database_UpdateRecordVersionEncryption_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// UpdateRecordVersionLimits provides a mock function for the type Database
+func (_mock *Database) UpdateRecordVersionLimits(ctx context.Context, recordID string, maxVersions *int) (models.Record, error) {
+	ret := _mock.Called(ctx, recordID, maxVersions)
+
+	if len(ret) == 0 {
+		panic("no return value specified for UpdateRecordVersionLimits")
+	}
+
+	var r0 models.Record
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, *int) (models.Record, error)); ok {
+		return returnFunc(ctx, recordID, maxVersions)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, *int) models.Record); ok {
+		r0 = returnFunc(ctx, recordID, maxVersions)
+	} else {
+		r0 = ret.Get(0).(models.Record)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, *int) error); ok {
+		r1 = returnFunc(ctx, recordID, maxVersions)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Database_UpdateRecordVersionLimits_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'UpdateRecordVersionLimits'
+type Database_UpdateRecordVersionLimits_Call struct {
+	*mock.Call
+}
+
+// UpdateRecordVersionLimits is a helper method to define mock.On call
+//   - ctx context.Context
+//   - recordID string
+//   - maxVersions *int
+func (_e *Database_Expecter) UpdateRecordVersionLimits(ctx interface{}, recordID interface{}, maxVersions interface{}) *Database_UpdateRecordVersionLimits_Call {
+	return &Database_UpdateRecordVersionLimits_Call{Call: _e.mock.On("UpdateRecordVersionLimits", ctx, recordID, maxVersions)}
+}
+
+func (_c *Database_UpdateRecordVersionLimits_Call) Run(run func(ctx context.Context, recordID string, maxVersions *int)) *Database_UpdateRecordVersionLimits_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 *int
+		if args[2] != nil {
+			arg2 = args[2].(*int)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *Database_UpdateRecordVersionLimits_Call) Return(record models.Record, err error) *Database_UpdateRecordVersionLimits_Call {
+	_c.Call.Return(record, err)
+	return _c
+}
+
+func (_c *Database_UpdateRecordVersionLimits_Call) RunAndReturn(run func(ctx context.Context, recordID string, maxVersions *int) (models.Record, error)) *Database_UpdateRecordVersionLimits_Call {
 	_c.Call.Return(run)
 	return _c
 }

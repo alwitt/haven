@@ -44,6 +44,9 @@ func TestENUMValues(t *testing.T) {
 			models.SystemEventTypeAddNewRecord,
 			models.SystemEventTypeDeleteRecord,
 			models.SystemEventTypePurgeRecordVersion,
+			models.SystemEventTypePruneRecordVersions,
+			models.SystemEventTypeUpdateRecordVersionLimit,
+			models.SystemEventTypeRenameRecord,
 		},
 		models.SystemEventTypeENUMType("").Values(),
 	)

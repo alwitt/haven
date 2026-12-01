@@ -43,17 +43,22 @@ DefineNewRecord define new data record
 
 	@param ctx context.Context - execution context
 	@param name string - record name
+	@param maxVersions *int - the most versions the record keeps; nil keeps every version.
+	    When set, it must be at least 1.
 	@returns record entry
 */
-func (d *databaseImpl) DefineNewRecord(_ context.Context, name string) (models.Record, error) {
+func (d *databaseImpl) DefineNewRecord(
+	_ context.Context, name string, maxVersions *int,
+) (models.Record, error) {
 	if err := d.requireSystemReady(); err != nil {
 		return models.Record{}, err
 	}
 
 	newEntry := RecordDBEntry{
 		Record: models.Record{
-			ID:   uuid.NewString(),
-			Name: name,
+			ID:          uuid.NewString(),
+			Name:        name,
+			MaxVersions: maxVersions,
 		},
 	}
 
@@ -195,6 +200,236 @@ func (d *databaseImpl) DeleteRecord(_ context.Context, recordID string) error {
 	return nil
 }
 
+/*
+UpdateRecordVersionLimits change the most versions a data record keeps
+
+The new limit is enforced at once: if the record holds more versions than it allows, the
+oldest are pruned in the same transaction.
+
+	@param ctx context.Context - execution context
+	@param recordID string - data record ID
+	@param maxVersions *int - the most versions the record keeps; nil keeps every version.
+	    When set, it must be at least 1.
+	@returns the updated record entry
+*/
+func (d *databaseImpl) UpdateRecordVersionLimits(
+	_ context.Context, recordID string, maxVersions *int,
+) (models.Record, error) {
+	if err := d.requireSystemReady(); err != nil {
+		return models.Record{}, err
+	}
+
+	entry, err := d.getRecordEntry(recordID)
+	if err != nil {
+		return models.Record{}, goutils.NewRuntimeError(
+			fmt.Sprintf("failed to fetch record %s", recordID), err, true,
+		)
+	}
+
+	oldMaxVersions := entry.MaxVersions
+	limitChanged := !entry.SameVersionLimit(maxVersions)
+	entry.MaxVersions = maxVersions
+
+	if err := d.validator.Struct(&entry); err != nil {
+		return models.Record{}, goutils.NewValidationError(
+			fmt.Sprintf("new version limit for record %s is invalid", recordID), err, true,
+		)
+	}
+
+	if limitChanged {
+		entry.UpdatedAt = time.Now().UTC()
+		if tmp := d.db.Model(&RecordDBEntry{}).
+			Where("id = ?", recordID).
+			Updates(map[string]interface{}{
+				"max_versions": maxVersions, "updated_at": entry.UpdatedAt,
+			}); tmp.Error != nil {
+			return models.Record{}, goutils.NewSQLError(
+				fmt.Sprintf("record %s version limit update failed", recordID), tmp.Error, true,
+			)
+		}
+
+		// Record this event
+		if _, err := d.defineNewSystemEvent(
+			models.SystemEventTypeUpdateRecordVersionLimit,
+			models.SystemEventRecordVersionLimitChanged{
+				RecordID:       entry.ID,
+				RecordName:     entry.Name,
+				OldMaxVersions: oldMaxVersions,
+				NewMaxVersions: maxVersions,
+			},
+		); err != nil {
+			return models.Record{}, goutils.NewRuntimeError(
+				fmt.Sprintf("failed to log record '%s' version limit audit event", entry.Name),
+				err, true,
+			)
+		}
+	}
+
+	if _, err := d.enforceRecordVersionLimit(recordID); err != nil {
+		return models.Record{}, err
+	}
+
+	return entry.Record, nil
+}
+
+/*
+UpdateRecordName give a data record a new name
+
+The record keeps its ID, its version limit and every version. A version's associated data
+does not include the record name, so every version stays decryptable.
+
+Renaming a record to the name it already has changes nothing and writes no audit event.
+
+The name is checked before the update, so a name already in use is reported as a
+goutils.ConsistencyError. Two transactions racing for the same free name can both pass that
+check; the unique index on the name still stops the second, which then fails with a
+goutils.SQLError.
+
+	@param ctx context.Context - execution context
+	@param recordID string - data record ID
+	@param newName string - the new record name
+	@returns the updated record entry
+*/
+func (d *databaseImpl) UpdateRecordName(
+	_ context.Context, recordID string, newName string,
+) (models.Record, error) {
+	if err := d.requireSystemReady(); err != nil {
+		return models.Record{}, err
+	}
+
+	entry, err := d.getRecordEntry(recordID)
+	if err != nil {
+		return models.Record{}, goutils.NewRuntimeError(
+			fmt.Sprintf("failed to fetch record %s", recordID), err, true,
+		)
+	}
+
+	if entry.Name == newName {
+		return entry.Record, nil
+	}
+
+	oldName := entry.Name
+	entry.Name = newName
+
+	if err := d.validator.Struct(&entry); err != nil {
+		return models.Record{}, goutils.NewValidationError(
+			fmt.Sprintf("new name for record %s is invalid", recordID), err, true,
+		)
+	}
+
+	// The new name must not belong to another record
+	var holders int64
+	if tmp := d.db.Model(&RecordDBEntry{}).
+		Where("name = ?", newName).
+		Count(&holders); tmp.Error != nil {
+		return models.Record{}, goutils.NewSQLError(
+			fmt.Sprintf("failed to check whether record name '%s' is in use", newName),
+			tmp.Error, true,
+		)
+	}
+	if holders > 0 {
+		return models.Record{}, goutils.NewConsistencyError(
+			fmt.Sprintf("record name '%s' is already in use", newName), nil, true,
+		)
+	}
+
+	entry.UpdatedAt = time.Now().UTC()
+	if tmp := d.db.Model(&RecordDBEntry{}).
+		Where("id = ?", recordID).
+		Updates(map[string]interface{}{
+			"name": newName, "updated_at": entry.UpdatedAt,
+		}); tmp.Error != nil {
+		return models.Record{}, goutils.NewSQLError(
+			fmt.Sprintf("record %s rename failed", recordID), tmp.Error, true,
+		)
+	}
+
+	// Record this event
+	if _, err := d.defineNewSystemEvent(
+		models.SystemEventTypeRenameRecord,
+		models.SystemEventRecordRenamed{
+			RecordID: entry.ID, OldRecordName: oldName, NewRecordName: newName,
+		},
+	); err != nil {
+		return models.Record{}, goutils.NewRuntimeError(
+			fmt.Sprintf("failed to log rename record '%s' audit event", oldName), err, true,
+		)
+	}
+
+	return entry.Record, nil
+}
+
+// pruneVersionBatchSize the most record versions one prune statement deletes
+//
+// A record that gains a limit after a long unbounded history can have far more versions to
+// prune than a single statement can bind as parameters.
+const pruneVersionBatchSize = 500
+
+// enforceRecordVersionLimit prune the oldest versions of a record past its version limit
+//
+// The limit is read from the stored record, not from a copy the caller holds, because the
+// stored row is the policy. Versions are aged out by ID: version IDs are ULIDs, which sort
+// by creation time, while created_at is caller-supplied and need not be monotonic. A
+// version just written therefore holds the newest ID, and is never pruned by its own write.
+//
+// Every prune writes one audit event listing each version it removed.
+//
+// Returns the IDs of the pruned versions, oldest first.
+func (d *databaseImpl) enforceRecordVersionLimit(recordID string) ([]string, error) {
+	entry, err := d.getRecordEntry(recordID)
+	if err != nil {
+		return nil, goutils.NewRuntimeError(
+			fmt.Sprintf("failed to fetch record %s", recordID), err, true,
+		)
+	}
+
+	if entry.MaxVersions == nil {
+		return nil, nil
+	}
+	maxVersions := *entry.MaxVersions
+
+	var versionIDs []string
+	if tmp := d.db.Model(&RecordVersionDBEntry{}).
+		Where("record_id = ?", recordID).
+		Order("id asc").
+		Pluck("id", &versionIDs); tmp.Error != nil {
+		return nil, goutils.NewSQLError(
+			fmt.Sprintf("failed to list versions of record %s", recordID), tmp.Error, true,
+		)
+	}
+
+	if len(versionIDs) <= maxVersions {
+		return nil, nil
+	}
+	pruned := versionIDs[:len(versionIDs)-maxVersions]
+
+	for start := 0; start < len(pruned); start += pruneVersionBatchSize {
+		batch := pruned[start:min(start+pruneVersionBatchSize, len(pruned))]
+		if tmp := d.db.
+			Where("record_id = ? AND id IN ?", recordID, batch).
+			Delete(&RecordVersionDBEntry{}); tmp.Error != nil {
+			return nil, goutils.NewSQLError(
+				fmt.Sprintf("failed to prune versions of record %s", recordID), tmp.Error, true,
+			)
+		}
+	}
+
+	// Record this event
+	if _, err := d.defineNewSystemEvent(
+		models.SystemEventTypePruneRecordVersions,
+		models.SystemEventRecordVersionsPruned{
+			RecordID: entry.ID, RecordName: entry.Name, VersionIDs: pruned,
+		},
+	); err != nil {
+		return nil, goutils.NewRuntimeError(
+			fmt.Sprintf("failed to log record '%s' version prune audit event", entry.Name),
+			err, true,
+		)
+	}
+
+	return pruned, nil
+}
+
 // ======================================================================================
 // Data record versions
 
@@ -214,6 +449,9 @@ DefineNewVersionForRecord define new data record version
 
 The caller assigns the version ID (see NewRecordVersionID) because it is bound into
 the value's AEAD associated data, so it must be fixed before the value is encrypted.
+
+If the record has a version limit, the oldest versions past it are pruned in the same
+transaction.
 
 	@param ctx context.Context - execution context
 	@param record models.Record - the parent data record
@@ -260,6 +498,10 @@ func (d *databaseImpl) DefineNewVersionForRecord(
 		return models.RecordVersion{}, goutils.NewSQLError(
 			fmt.Sprintf("new version for record %s insert failed", record.ID), tmp.Error, true,
 		)
+	}
+
+	if _, err := d.enforceRecordVersionLimit(record.ID); err != nil {
+		return models.RecordVersion{}, err
 	}
 
 	return newEntry.RecordVersion, nil
@@ -334,10 +576,12 @@ func (d *databaseImpl) UpdateRecordVersionEncryption(
 /*
 PurgeRecordVersion destroy one record version
 
-This is the only way a version is removed without its record being removed with it. It
-exists for versions an encryption key rotation cannot decrypt, which block the rotation
+It exists for versions an encryption key rotation cannot decrypt, which block the rotation
 and can therefore only be restored from a backup or destroyed. Every purge is audited
 because the row is the only record that the data ever existed.
+
+Pruning a record to its version limit is the only other way a version is removed without
+its record being removed with it.
 
 	@param ctx context.Context - execution context
 	@param versionID string - data record version ID

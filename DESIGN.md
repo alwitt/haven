@@ -53,12 +53,14 @@ those copies at runtime.
 - **Values are encrypted at rest.** Plain text is never written to the database. The
   encryption key material itself is stored only in wrapped form (§4).
 - **Values are versioned.** Recording a key does not overwrite its previous value; it
-  appends a new version. History is retained until the record is deleted.
+  appends a new version. History is retained until the record is deleted, or until the
+  record's version limit ages its oldest versions out (§9.3).
 - **Values are bound to their row.** A cipher text cannot be moved to a different record,
   a different version, or re-associated with a different key without failing
   authentication (§4.2).
 - **Lifecycle events are audited.** Key creation, key retirement, key deletion, record
-  creation, record deletion, and rotation boundaries are recorded in an append-only table.
+  creation, record deletion, record renames, version limit changes, version prunes, and
+  rotation boundaries are recorded in an append-only table.
 
 ### 1.2 What it is not
 
@@ -148,6 +150,10 @@ Two consequences worth knowing:
 - A method called with a non-nil `activeDBClient` does **not** open a transaction, so it
   cannot commit. Whoever opened the transaction owns the commit.
 
+Both entry point constructors, `haven.NewProtectedKVStore` and `haven.NewMaintenanceRunner`,
+return the `db.Client` they create. That is how an embedding application opens a
+transaction of its own to pass in as `activeDBClient`.
+
 ### 2.3 `models` is dependency-free
 
 `models` holds the entities, the string ENUM types with their `Values()` and
@@ -196,7 +202,8 @@ One row per key in the KV store.
 | Column | Notes |
 |---|---|
 | `id` | UUID |
-| `name` | the KV key. **Unique** — one record per name. |
+| `name` | the KV key. **Unique** — one record per name. Can be changed (§9.4); `id` cannot. |
+| `max_versions` | the most versions the record keeps (§9.3). `NULL` keeps every version; otherwise at least 1. |
 | `created_at`, `updated_at` | |
 
 ### 3.4 `record_versions`
@@ -634,9 +641,10 @@ retired keys (§5.2), so the scan has no scope; and an undecryptable version und
 business. Both are O(versions under retired keys) in AEAD operations — this is a
 maintenance-window diagnostic, not a health check.
 
-`PurgeUndecryptableVersions`, and the `db.Database.PurgeRecordVersion` beneath it, are the
-**only** path in `haven` that deletes a record version without deleting its record. Everything else that removes versions does so by cascade from
-`DeleteRecord`.
+`PurgeUndecryptableVersions`, and the `db.Database.PurgeRecordVersion` beneath it, are one
+of two paths in `haven` that delete a record version without deleting its record. The other
+is pruning a record to its version limit (§9.3). Everything else that removes versions does
+so by cascade from `DeleteRecord`.
 
 ### 7.3 `RotateKEK`
 
@@ -749,9 +757,13 @@ migrating, which would leave a version nothing will ever re-encrypt.
 
 ### 8.1 The persistence layer refuses record writes outside `READY`
 
-[`DefineNewRecord`](db/record.go), [`DefineNewVersionForRecord`](db/record.go) and
-[`DeleteRecord`](db/record.go) read `system_params` at the top of their own transaction and
-fail with a `goutils.RuntimeError` unless the state is `READY`.
+[`DefineNewRecord`](db/record.go), [`DefineNewVersionForRecord`](db/record.go),
+[`DeleteRecord`](db/record.go), [`UpdateRecordVersionLimits`](db/record.go) and
+[`UpdateRecordName`](db/record.go) read `system_params` at the top of their own transaction
+and fail with a `goutils.RuntimeError` unless the state is `READY`.
+`UpdateRecordVersionLimits` is guarded because it can prune versions (§9.3).
+`UpdateRecordName` touches no cipher text; it is guarded so that every record write closes
+outside `READY`, not only the ones a rotation could miss (§9.4).
 
 The check lives in the persistence layer rather than in `store` because it is the last
 point before the data, so it catches every caller including ones that bypass `store`. Its
@@ -770,8 +782,8 @@ The drain in §7.2 (c) writes `record_versions`, which is exactly what §8.1 for
 similar — that updates the encryption columns of an existing version.
 
 This is a real benefit of putting the guard on specific methods rather than on a connection
-or a transaction: the guarded set is exactly the three methods `store` uses to mutate record
-data. `RecordEncryptionKey` is likewise unguarded, since only maintenance creates keys.
+or a transaction: the guarded set is exactly the methods that change record data.
+`RecordEncryptionKey` is likewise unguarded, since only maintenance creates keys.
 
 ### 8.3 The KV store constructor checks state and stops minting keys
 
@@ -814,11 +826,13 @@ change in §3.4 matters.
 
 | Method | Behaviour |
 |---|---|
-| `RecordKeyValue(ctx, key, value, timestamp, …)` | Append a new version for `key`, creating the record if absent. Returns the record and the new version. |
+| `RecordKeyValue(ctx, key, value, timestamp, maxVersions, …)` | Append a new version for `key`, creating the record if absent. A non-`nil` `maxVersions` sets the key's version limit (§9.3). Returns the record and the new version. |
 | `ListKeyVersions(ctx, key, …)` | The record and all its versions, newest first. |
 | `GetValueOfKeyAtVersionID(ctx, versionID, …)` | Fetch a version by ID and decrypt it. |
 | `GetValueOfKeyAtVersion(ctx, versionEntry, …)` | Decrypt an already-fetched version. No database access. |
 | `DeleteKey(ctx, key, …)` | Delete the record and, by cascade, every version of it. |
+| `UpdateMaxKeyVersions(ctx, key, maxVersions, …)` | Change the key's version limit and enforce it at once; `nil` removes it (§9.3). Returns the updated record. |
+| `RenameKey(ctx, key, newKey, …)` | Give the key a new name; its record ID, version limit and versions stay (§9.4). A name already in use fails with `goutils.ConsistencyError`. Returns the updated record. |
 
 ### 9.1 The write path
 
@@ -829,12 +843,16 @@ change in §3.4 matters.
 2. Look up the record by name. A `goutils.NotFoundError` — and *only* that — means the
    record does not exist yet and must be created. Any other error is a genuine failure and
    aborts the write. (Treating every lookup error as not-found turns a transient SQL
-   failure into a duplicate-name insert attempt.)
-3. Generate the version ID **before** encrypting. The ID is part of the AAD (§4.2), so it
+   failure into a duplicate-name insert attempt.) A new record is created with the
+   `maxVersions` given.
+3. If the record already exists and `maxVersions` is set and differs from its limit, change
+   the limit (§9.3). This happens **before** the insert, so the new version is written
+   under the limit the caller asked for.
+4. Generate the version ID **before** encrypting. The ID is part of the AAD (§4.2), so it
    must be fixed first. This is why `DefineNewVersionForRecord` takes a caller-supplied
    version ID rather than generating its own.
-4. Encrypt the value under `workingKey` with the AAD for the row being created.
-5. Insert the version.
+5. Encrypt the value under `workingKey` with the AAD for the row being created.
+6. Insert the version, which enforces the record's version limit.
 
 ### 9.2 `workingKey` is resolved once
 
@@ -854,6 +872,93 @@ ones that resolved their key against a `READY` system.
 This is worth stating explicitly because it is a case where the right implementation is the
 simple one *given a documented operating assumption*, and looks like an oversight without
 it.
+
+### 9.3 Bounded version history
+
+A record can carry a **version limit**, `records.max_versions`. `NULL`, the default, keeps
+every version. Otherwise the limit is at least 1, and the record keeps only that many of its
+newest versions.
+
+The limit exists because history costs something even when nothing reads it. A key whose
+value is replaced on a schedule — a token the embedding application re-records every hour —
+grows without bound, and every version is re-encrypted by every DEK rotation (§7.2 (c)).
+Without a limit, the only way to shed that history is `DeleteKey`, which destroys the key
+with it.
+
+| Persistence call | Effect on the limit |
+|---|---|
+| `DefineNewRecord(ctx, name, maxVersions)` | sets it when the record is created |
+| `DefineNewVersionForRecord` | enforces it: after the insert, versions past the limit are pruned |
+| `UpdateRecordVersionLimits(ctx, recordID, maxVersions)` | changes it, and enforces the new limit at once |
+
+Both enforcing calls share one helper, and it follows these rules:
+
+- **Oldest means the smallest version ID.** Version IDs are ULIDs (§3.4), so they sort by
+  creation. `created_at` is caller-supplied and plays no part. A version just written holds
+  the newest ID, so its own write never prunes it.
+- **The stored limit is the policy.** Enforcement re-reads the record row rather than trust
+  the `models.Record` the caller passed in, so a stale copy cannot apply an old limit.
+- **Pruning happens in the write's transaction.** A write that rolls back prunes nothing.
+- **Large prunes are deleted in batches.** A record that gains a limit after a long history
+  can have more versions to remove than one statement can bind as parameters.
+- **A limit below 1 is refused** with a `goutils.ValidationError`. A limit of 0 would prune
+  the version a write has just added.
+
+`UpdateRecordVersionLimits` deletes record data, so it sits behind the §8.1 guard with the
+other record writes. Nothing is pruned while a maintenance action owns the system.
+
+`store` exposes the limit by key name, in two places:
+
+- **`RecordKeyValue(…, maxVersions, …)`.** `nil` leaves the key's limit as it is, so a new
+  key keeps every version. A new key is created with the limit given. On an existing key,
+  a limit that differs from the stored one is changed before the value is written (§9.1);
+  the same limit changes nothing and writes no event. `RecordKeyValue` cannot remove a
+  limit, because `nil` already means "leave it alone".
+- **`UpdateMaxKeyVersions(ctx, key, maxVersions, …)`** changes the limit without writing a
+  value, and is how a limit is removed (`nil`).
+
+Lowering a limit through `RecordKeyValue` can log two prune events in one write: one when
+the limit changes, and one when the new version takes the count past it again. Both are
+accurate records of what was removed.
+
+Both store calls stand on `db.Database.UpdateRecordVersionLimits`, which stays available
+through the `db.Client` (§2.2) for a caller that holds a record ID rather than a key name.
+
+Each prune writes one `PRUNE_RECORD_VERSIONS` audit event naming the record and listing
+every version it removed, oldest first. Each change to a limit writes
+`UPDATE_RECORD_VERSION_LIMIT` with the old and new limits. Setting a limit to the value it
+already has writes nothing (§10).
+
+### 9.4 Renaming a record
+
+[`db.Database.UpdateRecordName(ctx, recordID, newName)`](db/record.go) changes a record's
+`name`. The record keeps its ID, its version limit, its `created_at` and every version.
+Without it, a rename means recording the value under a new name and deleting the old record,
+which loses the history and changes the ID.
+
+Every version stays decryptable. Its associated data is `record_id | version_id |
+enc_key_id` (§4.2) and does not include the name, so a rename touches only the record row
+and needs no cryptography.
+
+The rules:
+
+- **Renaming a record to the name it already has changes nothing.** Nothing is written and
+  no event is logged, the same as setting a version limit to its current value (§9.3).
+- **A name in use is refused with a `goutils.ConsistencyError`.** The new name is checked
+  against `records.name` before the update, so the caller can tell "that name is taken"
+  apart from a failed statement.
+- **The unique index is the backstop.** Two transactions racing for the same free name can
+  both pass the check. The unique index on `records.name` still stops the second one, which
+  then fails with a `goutils.SQLError` rather than a `ConsistencyError`.
+- **A rename is a record write**, so it sits behind the §8.1 guard.
+
+Each rename writes a `RENAME_RECORD` audit event with the record ID and the old and new
+names. Earlier events keep the name the record had when they were written; this event is
+what links the two.
+
+`store` exposes the rename by key name as `RenameKey(ctx, key, newKey, …)`. It stands on
+`db.Database.UpdateRecordName`, which stays available through the `db.Client` (§2.2) for a
+caller that holds a record ID rather than a key name.
 
 ---
 
@@ -875,6 +980,9 @@ it.
 | `ADD_NEW_RECORD` | `DefineNewRecord` |
 | `DELETE_RECORD` | `DeleteRecord` |
 | `PURGE_UNDECRYPTABLE_VERSION` | §7.2.1 — one per destroyed version |
+| `PRUNE_RECORD_VERSIONS` | §9.3 — one per prune, listing every version it removed |
+| `UPDATE_RECORD_VERSION_LIMIT` | §9.3 — `UpdateRecordVersionLimits`, when the limit changes |
+| `RENAME_RECORD` | §9.4 — `UpdateRecordName`, when the name changes |
 
 `RETIRE_ENCRYPTION_KEY` replaces the old `DEACTIVATE_ENCRYPTION_KEY`.
 `ACTIVATE_ENCRYPTION_KEY` and `SYSTEM_INITIALIZING` are removed along with the API and
@@ -893,9 +1001,11 @@ the state they moved between is the whole content.
 otherwise write one audit row per version, drowning the log in noise that carries no
 information the rotation-completed event does not already imply.
 
-Per-row **destruction** is the opposite case, and is audited individually. Which versions
-§7.2.1 destroyed is information no other event implies, and it is the only record that they
-ever existed.
+Per-row **destruction** is the opposite case, and is always audited. Which versions were
+destroyed is information no other event implies, and it is the only record that they ever
+existed. §7.2.1 writes one event per destroyed version. A §9.3 prune writes one event per
+prune, and that event lists every version it removed, so no destroyed version goes
+unrecorded.
 
 ---
 
@@ -915,7 +1025,7 @@ if errors.As(err, &notFound) { … }
 | `goutils.SQLError` | goutils | `db` — a failed SQL statement |
 | `goutils.NotFoundError` | goutils | `db` — a single-entry fetch found nothing |
 | `goutils.ValidationError` | goutils | model validation, certificate rejection |
-| `goutils.ConsistencyError` | goutils | illegal state transitions |
+| `goutils.ConsistencyError` | goutils | illegal state transitions; a rename to a name already in use (§9.4) |
 | `goutils.RuntimeError` | goutils | wrapping at the `db` API boundary; lifecycle guard rails (§8.1) |
 | `goutils.PersistenceError` | goutils | layers wrapping a `db` failure — `store`, `encryption`, `maintenance` |
 | `models.EncryptionError` | haven | `encryption` — cryptographic failures |
@@ -979,7 +1089,8 @@ The model changes this design introduces each need a migration:
 
 - `encryption_keys.kek_id`, `NOT NULL`;
 - `encryption_keys.state` and `system_params.state` ENUM value rewrites;
-- `record_versions.enc_key_id` from `ON DELETE CASCADE` to `ON DELETE RESTRICT`.
+- `record_versions.enc_key_id` from `ON DELETE CASCADE` to `ON DELETE RESTRICT`;
+- `records.max_versions`, nullable (§9.3).
 
 Because no embedding project has reached production, existing development databases are
 recreated rather than migrated. A `NOT NULL` `kek_id` on rows whose wrapping KEK is unknown
@@ -1048,9 +1159,11 @@ and would otherwise be easy to write in a form that always passes:
 | 8.2 Unguarded maintenance write | Built — `db.Database.UpdateRecordVersionEncryption` |
 | 8.3 KV store constructor check | Built — `NewProtectedKVStore` checks the state, takes the first `ACTIVE` key, and never mints |
 | 9. KV store semantics | Built |
+| 9.3 Bounded version history | Built — `RecordKeyValue` and `UpdateMaxKeyVersions` on `store`, `UpdateRecordVersionLimits` on `db.Database` |
+| 9.4 Renaming a record | Built — `RenameKey` on `store`, `UpdateRecordName` on `db.Database` |
 | 10. Audit log | Built |
 | 11. Error taxonomy | Built |
-| 12. Persistence and deployment | Built; the migration for §3 is not yet generated |
+| 12. Persistence and deployment | Built; the migration for `records.max_versions` (§9.3) is not yet generated |
 | 13. Testing strategy | Built, including the crash-resume tests for both rotations |
 
 ---
@@ -1075,9 +1188,3 @@ afterwards. A library cannot, because there is no process guaranteed to be alive
 draining.
 
 **Access control and multi-tenancy.** Out of scope permanently (§1.2).
-
-**Exposing `db.Client` from the entry point.** `haven.NewProtectedKVStore` creates the
-persistence client internally and does not return it, so an embedding application cannot
-obtain a `db.Database` to pass as `activeDBClient` — the composition mechanism in §2.2 is
-therefore unreachable from outside. Either returning the client alongside the store or
-accepting one as a parameter would fix it. Still open, and unrelated to the lifecycle work.

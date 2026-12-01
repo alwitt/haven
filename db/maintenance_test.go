@@ -33,7 +33,7 @@ func TestDBRecordDataGuardRails(t *testing.T) {
 	assert.Nil(uut.UseDatabaseInTransaction(
 		utCtx, func(ctx context.Context, dbClient db.Database) error {
 			var err error
-			if existing, err = dbClient.DefineNewRecord(ctx, uuid.NewString()); err != nil {
+			if existing, err = dbClient.DefineNewRecord(ctx, uuid.NewString(), nil); err != nil {
 				return err
 			}
 			key, err = dbClient.RecordEncryptionKey(ctx, []byte(uuid.NewString()), testKekID)
@@ -58,7 +58,7 @@ func TestDBRecordDataGuardRails(t *testing.T) {
 
 		assert.Error(uut.UseDatabaseInTransaction(
 			utCtx, func(ctx context.Context, dbClient db.Database) error {
-				_, err := dbClient.DefineNewRecord(ctx, uuid.NewString())
+				_, err := dbClient.DefineNewRecord(ctx, uuid.NewString(), nil)
 				return err
 			},
 		), "DefineNewRecord must be refused in %s", closedState)
@@ -79,6 +79,21 @@ func TestDBRecordDataGuardRails(t *testing.T) {
 			},
 		), "DeleteRecord must be refused in %s", closedState)
 
+		limit := 1
+		assert.Error(uut.UseDatabaseInTransaction(
+			utCtx, func(ctx context.Context, dbClient db.Database) error {
+				_, err := dbClient.UpdateRecordVersionLimits(ctx, existing.ID, &limit)
+				return err
+			},
+		), "UpdateRecordVersionLimits must be refused in %s", closedState)
+
+		assert.Error(uut.UseDatabaseInTransaction(
+			utCtx, func(ctx context.Context, dbClient db.Database) error {
+				_, err := dbClient.UpdateRecordName(ctx, existing.ID, uuid.NewString())
+				return err
+			},
+		), "UpdateRecordName must be refused in %s", closedState)
+
 		// Reading is never blocked: every version stays decryptable throughout a rotation
 		assert.Nil(uut.UseDatabaseInTransaction(
 			utCtx, func(ctx context.Context, dbClient db.Database) error {
@@ -93,7 +108,20 @@ func TestDBRecordDataGuardRails(t *testing.T) {
 	// Back in READY, the same calls succeed
 	assert.Nil(uut.UseDatabaseInTransaction(
 		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			_, err := dbClient.DefineNewRecord(ctx, uuid.NewString())
+			_, err := dbClient.DefineNewRecord(ctx, uuid.NewString(), nil)
+			return err
+		},
+	))
+	assert.Nil(uut.UseDatabaseInTransaction(
+		utCtx, func(ctx context.Context, dbClient db.Database) error {
+			limit := 1
+			_, err := dbClient.UpdateRecordVersionLimits(ctx, existing.ID, &limit)
+			return err
+		},
+	))
+	assert.Nil(uut.UseDatabaseInTransaction(
+		utCtx, func(ctx context.Context, dbClient db.Database) error {
+			_, err := dbClient.UpdateRecordName(ctx, existing.ID, uuid.NewString())
 			return err
 		},
 	))
@@ -117,10 +145,26 @@ func TestDBRecordDataGuardRailsBeforeInit(t *testing.T) {
 
 	assert.Error(uut.UseDatabaseInTransaction(
 		utCtx, func(ctx context.Context, dbClient db.Database) error {
-			_, err := dbClient.DefineNewRecord(ctx, uuid.NewString())
+			_, err := dbClient.DefineNewRecord(ctx, uuid.NewString(), nil)
 			return err
 		},
 	))
+
+	// The guard answers before the record is looked up, so the refusal names the state
+	// rather than reporting an unknown record
+	limit := 1
+	assert.ErrorContains(uut.UseDatabaseInTransaction(
+		utCtx, func(ctx context.Context, dbClient db.Database) error {
+			_, err := dbClient.UpdateRecordVersionLimits(ctx, uuid.NewString(), &limit)
+			return err
+		},
+	), string(models.SystemStatePreInit))
+	assert.ErrorContains(uut.UseDatabaseInTransaction(
+		utCtx, func(ctx context.Context, dbClient db.Database) error {
+			_, err := dbClient.UpdateRecordName(ctx, uuid.NewString(), uuid.NewString())
+			return err
+		},
+	), string(models.SystemStatePreInit))
 
 	// Encryption keys are exempt: a maintenance action mints the first one to reach READY
 	assert.Nil(uut.UseDatabaseInTransaction(
@@ -152,7 +196,7 @@ func TestDBUpdateRecordVersionEncryption(t *testing.T) {
 	assert.Nil(uut.UseDatabaseInTransaction(
 		utCtx, func(ctx context.Context, dbClient db.Database) error {
 			var err error
-			if record, err = dbClient.DefineNewRecord(ctx, uuid.NewString()); err != nil {
+			if record, err = dbClient.DefineNewRecord(ctx, uuid.NewString(), nil); err != nil {
 				return err
 			}
 			if oldKey, err = dbClient.RecordEncryptionKey(
@@ -264,7 +308,7 @@ func TestDBPurgeRecordVersion(t *testing.T) {
 	assert.Nil(uut.UseDatabaseInTransaction(
 		utCtx, func(ctx context.Context, dbClient db.Database) error {
 			var err error
-			if record, err = dbClient.DefineNewRecord(ctx, recordName); err != nil {
+			if record, err = dbClient.DefineNewRecord(ctx, recordName, nil); err != nil {
 				return err
 			}
 			if key, err = dbClient.RecordEncryptionKey(

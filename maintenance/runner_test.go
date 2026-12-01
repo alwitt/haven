@@ -174,7 +174,7 @@ func (f testFixture) writeValues(
 	kvStore := f.newStore(utCtx, t)
 
 	for key, value := range values {
-		_, _, err := kvStore.RecordKeyValue(utCtx, key, value, time.Now().UTC(), nil)
+		_, _, err := kvStore.RecordKeyValue(utCtx, key, value, time.Now().UTC(), nil, nil)
 		assert.Nil(err, "recording %s", key)
 	}
 }

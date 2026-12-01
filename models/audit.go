@@ -47,6 +47,16 @@ const (
 	// SystemEventTypePurgeRecordVersion a record version which could not be decrypted is
 	// destroyed
 	SystemEventTypePurgeRecordVersion SystemEventTypeENUMType = "PURGE_UNDECRYPTABLE_VERSION"
+
+	// SystemEventTypePruneRecordVersions the oldest versions of a data record are pruned to
+	// keep it within its version limit
+	SystemEventTypePruneRecordVersions SystemEventTypeENUMType = "PRUNE_RECORD_VERSIONS"
+
+	// SystemEventTypeUpdateRecordVersionLimit the version limit of a data record is changed
+	SystemEventTypeUpdateRecordVersionLimit SystemEventTypeENUMType = "UPDATE_RECORD_VERSION_LIMIT"
+
+	// SystemEventTypeRenameRecord a data record is given a new name
+	SystemEventTypeRenameRecord SystemEventTypeENUMType = "RENAME_RECORD"
 )
 
 // Values all valid SystemEventTypeENUMType values
@@ -63,6 +73,9 @@ func (SystemEventTypeENUMType) Values() []SystemEventTypeENUMType {
 		SystemEventTypeAddNewRecord,
 		SystemEventTypeDeleteRecord,
 		SystemEventTypePurgeRecordVersion,
+		SystemEventTypePruneRecordVersions,
+		SystemEventTypeUpdateRecordVersionLimit,
+		SystemEventTypeRenameRecord,
 	}
 }
 
@@ -133,6 +146,50 @@ func (a SystemEventAudit) ParseMetadata(validator *validator.Validate) (interfac
 			)
 		}
 		return parsed, nil
+
+	// Data record version limit related system audit events
+	case SystemEventTypePruneRecordVersions:
+		var parsed SystemEventRecordVersionsPruned
+		if err := json.Unmarshal(a.Metadata, &parsed); err != nil {
+			return nil, goutils.NewConsistencyError(
+				fmt.Sprintf("system event '%s' metadata parse failed", a.EventType), err, true,
+			)
+		}
+		if err := validator.Struct(&parsed); err != nil {
+			return nil, goutils.NewValidationError(
+				fmt.Sprintf("system event '%s' metadata validation failed", a.EventType), err, true,
+			)
+		}
+		return parsed, nil
+
+	case SystemEventTypeUpdateRecordVersionLimit:
+		var parsed SystemEventRecordVersionLimitChanged
+		if err := json.Unmarshal(a.Metadata, &parsed); err != nil {
+			return nil, goutils.NewConsistencyError(
+				fmt.Sprintf("system event '%s' metadata parse failed", a.EventType), err, true,
+			)
+		}
+		if err := validator.Struct(&parsed); err != nil {
+			return nil, goutils.NewValidationError(
+				fmt.Sprintf("system event '%s' metadata validation failed", a.EventType), err, true,
+			)
+		}
+		return parsed, nil
+
+	// Data record rename system audit events
+	case SystemEventTypeRenameRecord:
+		var parsed SystemEventRecordRenamed
+		if err := json.Unmarshal(a.Metadata, &parsed); err != nil {
+			return nil, goutils.NewConsistencyError(
+				fmt.Sprintf("system event '%s' metadata parse failed", a.EventType), err, true,
+			)
+		}
+		if err := validator.Struct(&parsed); err != nil {
+			return nil, goutils.NewValidationError(
+				fmt.Sprintf("system event '%s' metadata validation failed", a.EventType), err, true,
+			)
+		}
+		return parsed, nil
 	}
 	return nil, nil
 }
@@ -159,4 +216,39 @@ type SystemEventRecordVersionRelated struct {
 	RecordID string `json:"record_id" validate:"required,uuid_rfc4122"`
 	// RecordName the parent data record name
 	RecordName string `json:"record_name" validate:"required"`
+}
+
+// SystemEventRecordVersionsPruned system event metadata listing the versions pruned from one
+// data record to keep it within its version limit
+type SystemEventRecordVersionsPruned struct {
+	// RecordID the data record ID
+	RecordID string `json:"record_id" validate:"required,uuid_rfc4122"`
+	// RecordName the data record name
+	RecordName string `json:"record_name" validate:"required"`
+	// VersionIDs the IDs of the pruned versions, oldest first
+	VersionIDs []string `json:"version_ids" validate:"required,min=1,dive,required"`
+}
+
+// SystemEventRecordVersionLimitChanged system event metadata for a change to a data record's
+// version limit
+type SystemEventRecordVersionLimitChanged struct {
+	// RecordID the data record ID
+	RecordID string `json:"record_id" validate:"required,uuid_rfc4122"`
+	// RecordName the data record name
+	RecordName string `json:"record_name" validate:"required"`
+	// OldMaxVersions the version limit before the change; nil means no limit
+	OldMaxVersions *int `json:"old_max_versions,omitempty" validate:"omitempty,min=1"`
+	// NewMaxVersions the version limit after the change; nil means no limit
+	NewMaxVersions *int `json:"new_max_versions,omitempty" validate:"omitempty,min=1"`
+}
+
+// SystemEventRecordRenamed system event metadata for a data record given a new name
+type SystemEventRecordRenamed struct {
+	// RecordID the data record ID
+	RecordID string `json:"record_id" validate:"required,uuid_rfc4122"`
+	// OldRecordName the data record name before the rename
+	OldRecordName string `json:"old_record_name" validate:"required"`
+	// NewRecordName the data record name after the rename; a rename which keeps the name is
+	// not an event
+	NewRecordName string `json:"new_record_name" validate:"required,nefield=OldRecordName"`
 }

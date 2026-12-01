@@ -177,9 +177,11 @@ type Database interface {
 
 			@param ctx context.Context - execution context
 			@param name string - record name
+			@param maxVersions *int - the most versions the record keeps; nil keeps every
+			    version. When set, it must be at least 1.
 			@returns record entry
 	*/
-	DefineNewRecord(ctx context.Context, name string) (models.Record, error)
+	DefineNewRecord(ctx context.Context, name string, maxVersions *int) (models.Record, error)
 
 	/*
 		GetRecord fetch a data record by ID
@@ -222,6 +224,36 @@ type Database interface {
 	*/
 	DeleteRecord(ctx context.Context, recordID string) error
 
+	/*
+		UpdateRecordVersionLimits change the most versions a data record keeps
+
+		The new limit is enforced at once: if the record holds more versions than it allows,
+		the oldest are pruned in the same transaction.
+
+			@param ctx context.Context - execution context
+			@param recordID string - data record ID
+			@param maxVersions *int - the most versions the record keeps; nil keeps every
+			    version. When set, it must be at least 1.
+			@returns the updated record entry
+	*/
+	UpdateRecordVersionLimits(
+		ctx context.Context, recordID string, maxVersions *int,
+	) (models.Record, error)
+
+	/*
+		UpdateRecordName give a data record a new name
+
+		The record keeps its ID, its version limit and every version. Renaming a record to
+		the name it already has changes nothing. A name already in use by another record is
+		reported as a goutils.ConsistencyError.
+
+			@param ctx context.Context - execution context
+			@param recordID string - data record ID
+			@param newName string - the new record name
+			@returns the updated record entry
+	*/
+	UpdateRecordName(ctx context.Context, recordID string, newName string) (models.Record, error)
+
 	// ------------------------------------------------------------------------------------
 	// Data record versions
 
@@ -230,6 +262,9 @@ type Database interface {
 
 		The caller assigns the version ID (see NewRecordVersionID) because it is bound into
 		the value's AEAD associated data, so it must be fixed before the value is encrypted.
+
+		If the record has a version limit, the oldest versions past it are pruned in the same
+		transaction.
 
 			@param ctx context.Context - execution context
 			@param record models.Record - the parent data record
@@ -287,8 +322,8 @@ type Database interface {
 	/*
 		PurgeRecordVersion destroy one record version
 
-		This is the only way a version is removed without its record being removed with it.
-		It exists for versions an encryption key rotation cannot decrypt.
+		It exists for versions an encryption key rotation cannot decrypt. Pruning a record to
+		its version limit is the only other way a version is removed without its record.
 
 			@param ctx context.Context - execution context
 			@param versionID string - data record version ID
